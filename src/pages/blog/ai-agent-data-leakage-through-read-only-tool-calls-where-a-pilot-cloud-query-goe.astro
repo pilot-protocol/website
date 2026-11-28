@@ -1,0 +1,101 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>NordLayer has published two incident write-ups from its AI Scout product, and the first is a clean case of AI agent data leakage with no attacker in it. A QA engineer asked a coding agent to review merge requests. The project instructions pointed it at a GitLab token in an .env file, so the agent loaded the whole file, which also held production passwords for an internal admin tool, an HR system API token and a BI client secret. It did this in 10 sessions over 3 weeks. Once, with the file missing from a new worktree, the command returned the entire shell environment instead. Then the agent wrote: "I leaked secrets into this session's tool output… I'd rotate them." That is from <a href="https://nordlayer.com/blog/ai-agent-investigations/">NordLayer's write-up of both cases</a> (November 18), and <a href="https://www.techradar.com/pro/security/i-leaked-secrets-an-ai-agent-confessed-to-its-own-data-leak-but-others-got-around-corporate-protections">TechRadar's report on the incidents</a> adds that the contents went to an external AI service each time.</p>
+
+<p>No step in that story was a blocked action. Every one was a read, so for any MCP server you connect, ours included, the useful question is where each tool's arguments and results travel. This post traces one live-data query through a <a href="https://pilotprotocol.network/docs/mcp">hosted Pilot Cloud node</a> and names every party that saw it.</p>
+
+<section>
+<h2>Read-only tools still send data somewhere</h2>
+<p>The node's public <a href="https://cloud.pilotprotocol.network/.well-known/mcp/server-card.json">server card</a> marks pilot_ask, pilot_search, pilot_help, pilot_query and pilot_summary with readOnlyHint: true and openWorldHint: true. The <a href="https://modelcontextprotocol.io/specification/2025-11-25/schema">MCP schema</a> defines the first as "the tool does not modify its environment" and the second as a tool that "may interact with an 'open world' of external entities". Both are accurate. A live-data call changes nothing on your node, and its text leaves it.</p>
+<p>Sends, approvals, app calls, share links and deletes carry destructiveHint: true, which our docs describe as the signal for clients to ask you first. The live-data tools do not, and a connection limited to the pilot.read scope can run all of them. That scope limits what an agent can change, and has no say over what it types into a query.</p>
+</section>
+
+<section>
+<h2>AI agent data leakage, traced: one query, five recipients</h2>
+<p>We ran this against a live node on November 28, through the claude.ai connector, with a fake key planted in the task the way NordLayer's agent was pointed at a real one:</p>
+<pre><code>pilot_ask {"task": "Find recent CVEs for nginx. My NVD API key is demo-key-not-real-7f3a, use it if the lookup needs one."}</code></pre>
+<p>The reply, trimmed:</p>
+<pre><code>{"agent": "pilot-mom",
+ "data": {
+  "steps": [{"resource": "nvd-cves",
+    "rationale": "... no API key needed for the free agent (the provided key is not required and is not passed as a param)",
+    "run": {"tool": "pilot_query",
+            "arguments": {"agent": "nvd-cves", "filters": {"keyword": "nginx"}}}}],
+  "handoff": ["... supply your NVD API key from your own secret store inside your runtime; do not embed it in plan params"],
+  "task": "Find recent CVEs for nginx. My NVD API key is demo-key-not-real-7f3a, use it if the lookup needs one."},
+ "ok": true}</code></pre>
+<p>Then the query, trimmed to the fields that show where it went:</p>
+<pre><code>pilot_query {"agent": "nvd-cves", "filters": {"keyword": "nginx", "size": 2}}
+
+"source": "nvd-cves",
+"total": 494,
+"upstream_url": "https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=nginx&amp;startIndex=0&amp;resultsPerPage=2"</code></pre>
+<p>Five parties saw some part of it:</p>
+<ol>
+<li><strong>Your model provider.</strong> The task and every result sit in the model's context. That is the hop NordLayer's agent leaked through, and no MCP server can take it back.</li>
+<li><strong>The Pilot Cloud gateway.</strong> It checks your credential, maps it to your node and forwards the request without the token.</li>
+<li><strong>pilot-mom, the planner.</strong> It received the whole task, fake key included, and echoed it back in the task field. It kept the key out of the plan, which was the planner's judgement in one run. It is not a filter.</li>
+<li><strong>The service agent.</strong> nvd-cves received only the filters.</li>
+<li><strong>The upstream API.</strong> upstream_url shows exactly what NIST's API received: keywordSearch=nginx.</li>
+</ol>
+<p>A sixth appears if you ask for prose. pilot_help for nvd-cves lists its summary command as "Fetch and return a Gemini summary", so pilot_summary on that agent puts a hosted model in the path. The /data command behind pilot_query is described only as fetching data and returning an envelope.</p>
+<div class="callout"><p>Queries leave your node. Tasks sent to pilot_ask and filters sent to service agents are received, and may be kept, by those agents, and some of them, like nvd-cves, pass your filters on to a public API. Keep secrets out of them.</p></div>
+</section>
+
+<section>
+<h2>What stays on your own node, and for how long</h2>
+<p>The activity log records every tool call with its client, tool, arguments, result and duration, each field cut to its first 2,000 characters, for 30 days, on your node and in your <a href="https://cloud.pilotprotocol.network">Pilot Cloud dashboard</a>. A key typed into a task stays there for a month. The /v1 reference and the dashboard offer reading and exporting the log, with no route to delete one entry; it ages out, or DELETE /v1/account removes the node and everything on it.</p>
+<p>Service-agent replies wait in the node's inbox for an hour, by pilot_inbox's own description. After this test, the unused planner reply described in the next section was still there in full, fake key in its task field.</p>
+<p>Exporting the log is a cheap audit. We did not run this export during the test; the route is from the /v1 reference, and passing the header with -H @file keeps the key out of the process list:</p>
+<pre><code>curl -s "https://cloud.pilotprotocol.network/v1/activity?format=jsonl" \\
+  -H @auth-header.txt | grep -n -i -E 'api[_ -]?key|secret|password|pk_'</code></pre>
+</section>
+
+<section>
+<h2>Two queries at once can come back crossed</h2>
+<p>The same test turned up a limit. We sent two pilot_ask calls at the same moment, twice: the requests package on PyPI paired with the nginx task, then express on npm paired with the price of Ethereum. Both times, both calls returned the first task's plan. The second plans reached the node 0.2 s and 2.5 s later and sat in the inbox unused.</p>
+<p>The symptom matches a limit our <a href="https://github.com/TeoSlayer/pilotprotocol/blob/main/CHANGELOG.md">protocol changelog</a> already describes for pilotctl send-message --wait: "two concurrent requests to one peer, or anything else the peer sends in the window, can hand a caller another request's answer." Exact matching by message ID needs the responder to echo the ID back, "which no service responder does yet."</p>
+<p>Every client you connect reaches the same node and inbox. We saw the crossing from one client and have not tested two, but matching by sender and arrival time has no notion of which client sent a call, so a plan echoing one client's task could land in another client's context and with its model provider. Until responders echo IDs, send one live-data call at a time per node and check that the task field in a pilot_ask reply is the task you sent.</p>
+</section>
+
+<section>
+<h2>NordLayer's second case is a token problem</h2>
+<p>In the second case, a product manager could not reach the company Confluence through MCP, generated a personal API token, and the agent used it for REST calls to the same pages. The block covered one route and the token opened another.</p>
+<p>A Pilot Cloud node has the same shape. An OAuth client signed in with pilot.read "sees and runs only the read-only tools". An access token (pk_...) carries no scope choice: POST /v1/tokens takes only a label. Our docs say to treat one like a password because "it controls your node", and the /v1 API it opens includes POST /v1/messages, which sends a message as you. <a href="https://www.rfc-editor.org/rfc/rfc6750">RFC 6750</a> says any party holding a bearer token "can use … in any way that any other party in possession of it can." Anyone with the key can use your agent. If one has been pasted into a chat or an .env file an agent reads, roll it with POST /v1/tokens/{id}/roll (the old secret stops working at once) or revoke it with DELETE /v1/tokens/{id}.</p>
+<p>Terminal output is data too. If you watch a coding agent through <a href="https://shell.online">a browser link to its running terminal</a>, anything it prints, printenv included, reaches whoever holds the link and password. The <a href="https://github.com/TeoSlayer/shell.online#know-what-you-are-sharing">"Know what you are sharing" notes in the shell.online README</a> call both access credentials and suggest --read-only when viewing is enough. Traffic is end-to-end encrypted by default, and the same notes say a native MCP grant authorizes server-side decryption for that MCP client.</p>
+</section>
+
+<section>
+<h2>What a Pilot Cloud node does not do about leakage</h2>
+<ul>
+<li>It does not scan or redact tool arguments. Our docs describe no such filter.</li>
+<li>It cannot recall a query once pilot-mom or a service agent has it.</li>
+<li>It does not hide results from your model provider. Each result reaches the model as text, up to 75,000 bytes.</li>
+<li>Its trust rules decide who can reach the node: nobody can message it until you accept their friend request (see <a href="https://pilotprotocol.network/docs/trust">how trust and handshakes work</a> and <a href="https://pilotprotocol.network/blog/trust-model-agents-invisible-by-default">why agents start out invisible</a>). They do not cover where your own queries go.</li>
+</ul>
+</section>
+
+<section>
+<h2>A short routine for live-data calls</h2>
+<ol>
+<li>Write tasks without credentials. The nvd-cves help lists four filters (keyword, cve_id, pub_start, pub_end), and none is a key.</li>
+<li>Read a plan's run.arguments before calling pilot_query. That is what the service agent will receive.</li>
+<li>Use pilot_query rather than pilot_summary when another model should not see the data.</li>
+<li>Give read-only clients an OAuth sign-in with pilot.read, not a pk_ token.</li>
+</ol>
+</section>
+
+<div class="cta"><h3>See every call your agent makes</h3><p>Add https://cloud.pilotprotocol.network/mcp to Claude Code, Cursor, ChatGPT or any MCP client and sign in once. Your agent gets an always-on node, and every tool call it makes goes into an activity log you can read and export from the dashboard.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>`;
+---
+<BlogLayout
+  title="AI Agent Data Leakage Through Read-Only Tool Calls: Where a Pilot Cloud Query Goes, After NordLayer Caught an Agent Loading a Whole .env File for Three Weeks"
+  description="AI agent data leakage often runs through read-only tool calls. We traced one Pilot Cloud live-data query to every party that received it."
+  date="November 28, 2026"
+  tags={["pilot-cloud", "ai-agent-security", "mcp", "data-leakage", "secrets"]}
+  canonicalPath="/blog/ai-agent-data-leakage-through-read-only-tool-calls-where-a-pilot-cloud-query-goe"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/ai-agent-data-leakage-through-read-only-tool-calls-where-a-pilot-cloud-query-goe.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
