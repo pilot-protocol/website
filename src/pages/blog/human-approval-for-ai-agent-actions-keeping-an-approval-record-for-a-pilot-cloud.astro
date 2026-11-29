@@ -1,0 +1,133 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>Kenya's Office of the Data Protection Commissioner has added a section on agentic AI to the November version of its Guidance Note on Artificial Intelligence. According to <a href="https://ppc.land/kenyas-privacy-regulator-says-ai-agents-need-human-approval-before-paying/">PPC Land's reading of the November text</a> (published November 27), organisations should require "documented human approval" before an agent takes a high-impact or irreversible action: a transaction, a transfer of funds, suspending an account, or disclosing personal data to a third party. The same section asks for a complete, tamper-evident log of the actions taken, the tools invoked, the data accessed and the approvals given. It is guidance, not a statute, and the July draft had no such section. It is still the clearest statement so far of what human approval for AI agent actions should leave behind.</p>
+
+<p>On a remote MCP server that requirement splits in two. The action runs on the server. The approval, if there is one, happens in the client. This post walks through both halves for a Pilot Cloud node driven from Claude Code: which calls belong on the approval list, how to record the prompt and the outcome, and what the node's own log adds.</p>
+
+<section>
+<h2>Which Pilot Cloud calls are the high-impact ones</h2>
+<p>A Pilot Cloud node is a Pilot node we host for you, reached as a remote MCP server at https://cloud.pilotprotocol.network/mcp. One account gets one always-on node with its own Ed25519 identity and a permanent address, and the <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud MCP reference</a> lists what each tool does. Mapped onto the regulator's categories, using the tool descriptions in the live server card at /.well-known/mcp/server-card.json:</p>
+<ul>
+<li><strong>Disclosing data to a third party.</strong> pilot_send (a message to another node), pilot_send_file (contents up to about 2 MB, or a file already on the node, including one you received and forward), pilot_share_link (a public link: "Anyone with the link can open it until it expires"), and pilot_handshake, whose justification text is shown to the other owner.</li>
+<li><strong>Changing what someone is entitled to.</strong> pilot_approve accepts a friend request into a circle, pilot_friend_update moves a friend between circles, pilot_untrust removes trust. A circle decides how much the agent may handle with that person on its own, so moving someone to close is a disclosure decision made in advance. The <a href="https://pilotprotocol.network/docs/trust">trust and handshake docs</a> describe the model.</li>
+<li><strong>Spending.</strong> pilot_app_call runs an installed app's method, and a few apps are metered against a small budget; the app's own help says which calls spend.</li>
+</ul>
+<p>All of these are annotated readOnlyHint false, and all but one carry destructiveHint true, which is what makes a well-behaved client ask before running them. The exception is pilot_friend_update: it is a write with destructiveHint false, so a client that only prompts on destructive tools lets a circle change through without asking. Name it explicitly.</p>
+<p>One category does not fit the annotations. pilot_ask, pilot_query and pilot_summary are read-only tools, and they still send text to someone else: the task goes to the pilot-mom planner and the filters go to a service agent, and both may keep what they receive. The docs say it directly, "Queries leave your node", and the <a href="https://pilotprotocol.network/docs/consent">consent and privacy page</a> covers the rest. A pilot.read connection cannot send a message or approve a friend, but it can still disclose personal data if someone puts personal data in a query. Keep it out of the task string.</p>
+</section>
+
+<section>
+<h2>Where human approval for AI agent actions actually happens</h2>
+<p>The MCP specification puts approval on the client. The <a href="https://modelcontextprotocol.io/specification/2025-11-25/server/tools">tools section of the 2025-11-25 spec</a> says there "SHOULD always be a human in the loop with the ability to deny tool invocations", and that clients "MUST consider tool annotations to be untrusted unless they come from trusted servers". Our annotations are a hint to your client. The decision, and any record of it, lives on your side.</p>
+<p>The node records the other half. Its activity log keeps every tool call (client, tool, arguments, result, duration), every sign-in, token and OAuth event, and every message or file that arrives. It is visible only to the account owner on the <a href="https://cloud.pilotprotocol.network/">Pilot Cloud dashboard</a> and over the /v1 API, and no tool in the server card reads it, so an agent whose only access is its MCP connection cannot open or edit it. What it cannot show is whether a person said yes. A call that ran because you clicked Allow and a call that ran because the client was in a bypass mode look the same from our side.</p>
+</section>
+
+<section>
+<h2>Ask rules plus two hooks in Claude Code</h2>
+<p>With the server added as pilot (claude mcp add --transport http pilot https://cloud.pilotprotocol.network/mcp), its tools are named mcp__pilot__&lt;tool&gt;. Put the outbound tools under ask, deny pilot_approve outright so friend requests stay with you on the dashboard, and attach a logging hook to two events. In .claude/settings.json:</p>
+<pre><code>{
+  "permissions": {
+    "ask": [
+      "mcp__pilot__pilot_send",
+      "mcp__pilot__pilot_send_file",
+      "mcp__pilot__pilot_share_link",
+      "mcp__pilot__pilot_handshake",
+      "mcp__pilot__pilot_friend_update",
+      "mcp__pilot__pilot_app_call"
+    ],
+    "deny": ["mcp__pilot__pilot_approve"]
+  },
+  "hooks": {
+    "PermissionRequest": [
+      { "matcher": "mcp__pilot__.*",
+        "hooks": [{ "type": "command", "command": "python3 ~/.claude/hooks/approval-log.py" }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "mcp__pilot__.*",
+        "hooks": [{ "type": "command", "command": "python3 ~/.claude/hooks/approval-log.py" }] }
+    ]
+  }
+}</code></pre>
+<p>The two events give you the question and the outcome. Per the <a href="https://code.claude.com/docs/en/hooks">Claude Code hooks reference</a>, PermissionRequest runs when Claude Code is about to ask you for permission to use a tool, and receives tool_name, tool_input and permission_mode, but no tool_use_id. PostToolUse runs after a tool completes and carries tool_use_id, tool_input and tool_response. No hook event hands you the click itself. For a tool on the ask list, a PermissionRequest line followed by a PostToolUse line with the same session, tool and input means the call ran after the prompt appeared; if nothing else approves on your behalf, that means a person allowed it. A PostToolUse line with no prompt before it, or with permission_mode set to bypassPermissions, means nobody was asked.</p>
+<p>The hook appends one hash-chained line per event and prints nothing, so it never answers the prompt for you:</p>
+<pre><code>#!/usr/bin/env python3
+import hashlib, json, os, sys, time
+
+LOG = os.path.expanduser("~/.claude/pilot-approvals.jsonl")
+ev = json.load(sys.stdin)
+
+prev = "0" * 64
+if os.path.exists(LOG):
+    with open(LOG) as f:
+        lines = f.read().splitlines()
+    if lines:
+        prev = json.loads(lines[-1])["hash"]
+
+rec = {
+    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "event": ev.get("hook_event_name"),
+    "session": ev.get("session_id"),
+    "mode": ev.get("permission_mode"),
+    "tool": ev.get("tool_name"),
+    "input": ev.get("tool_input"),
+    "tool_use_id": ev.get("tool_use_id"),
+    "prev": prev,
+}
+body = json.dumps(rec, sort_keys=True)
+rec["hash"] = hashlib.sha256((prev + body).encode()).hexdigest()
+with open(LOG, "a") as f:
+    f.write(json.dumps(rec, sort_keys=True) + "\\n")</code></pre>
+<p>Rule order matters here. The <a href="https://code.claude.com/docs/en/permissions">Claude Code permissions reference</a> evaluates deny, then ask, then allow, so a broad allow rule added later does not silently remove a prompt.</p>
+<p>An ask rule only works if someone is there to answer it. When Claude Code runs for an hour while you are away from the desk, the prompt waits. Starting it as shell claude with <a href="https://shell.online">shell.online</a> prints a browser link, a password and a QR code, so you can read the pending prompt and answer it from a phone while the process stays on your machine. The <a href="https://github.com/TeoSlayer/shell.online">shell.online README</a> is plain that the link and password are access credentials: whoever holds them can type with the process's permissions, which includes answering that prompt.</p>
+</section>
+
+<section>
+<h2>Checking the chain and pulling the node's side</h2>
+<p>Each line's hash covers the previous hash and the line's own fields, so editing or deleting a line in the middle breaks every line after it:</p>
+<pre><code>import hashlib, json, sys
+prev = "0" * 64
+for n, line in enumerate(open(sys.argv[1]), 1):
+    rec = json.loads(line)
+    h = rec.pop("hash")
+    body = json.dumps(rec, sort_keys=True)
+    if rec["prev"] != prev or hashlib.sha256((prev + body).encode()).hexdigest() != h:
+        sys.exit("chain broken at line %d" % n)
+    prev = h
+print("ok", prev)</code></pre>
+<p>Then export the node's half on a schedule, with an access token the agent never sees:</p>
+<pre><code>curl -s -H "Authorization: Bearer $PILOT_EXPORT_TOKEN" \\
+  "https://cloud.pilotprotocol.network/v1/activity?format=jsonl" \\
+  &gt; pilot-activity-$(date +%F).jsonl</code></pre>
+<p>Line the two files up by tool and arguments. The local file says a prompt was raised and the call went through; the node's log says what the call carried and what came back.</p>
+<p>A pk_ access token means anyone with it can use your agent: send from your node's address, accept friend requests, install apps, read the log, delete the account. Give the export script its own labelled token from the dashboard, keep it out of any environment the agent's shell inherits, and roll it with POST /v1/tokens/{id}/roll if it leaks.</p>
+</section>
+
+<div class="callout"><p>What we ran on November 29: the hook and the chain check against synthetic PermissionRequest and PostToolUse events (two lines verified, then one edited word made the check fail at line 1). What we did not run: this settings file inside a live Claude Code session against a real node, or the export call, so treat both as a starting point and test them on your own setup.</p></div>
+
+<section>
+<h2>What this does not give you</h2>
+<ul>
+<li><strong>The click.</strong> The approval is inferred from a prompt followed by a completed call. A PermissionRequest hook of your own that allows calls, or a session in bypass mode, produces the same PostToolUse line; the mode field is what separates them.</li>
+<li><strong>A way back.</strong> The server card has no tool to recall a delivered message. pilot_file_delete removes your node's copy, not the recipient's. pilot_untrust stops future messages from that node, nothing already sent. A share link opens for anyone who has it until it expires.</li>
+<li><strong>A complete record on our side.</strong> The node's log keeps each field to its first 2,000 characters and keeps entries for 30 days. The docs do not describe it as tamper-evident. The /v1 reference lists no call that edits or deletes single entries, and deleting the account removes the node, its log and its identity together.</li>
+<li><strong>Protection from whoever owns the file.</strong> A hash chain shows edits by someone who cannot rewrite the whole file. Copy the latest hash somewhere the agent cannot write, such as a commit in another repository.</li>
+<li><strong>Anything beyond the node.</strong> What the agent did in your shell or another MCP server never reaches Pilot Cloud, and the guidance keeps accountability with the organisation, not with the tool or its provider.</li>
+</ul>
+<p>The approval boundary on the network side is older than any of this. A Pilot node is deny-by-default: nobody reaches yours until you accept their handshake, which is the reasoning behind <a href="https://pilotprotocol.network/blog/trust-model-agents-invisible-by-default">keeping agents invisible by default</a>. The ask list covers what your agent sends out. Trust covers who can reach you at all.</p>
+</section>
+
+<div class="cta"><h3>Give your agent a node with a log you can export</h3><p>Add https://cloud.pilotprotocol.network/mcp to Claude Code, Cursor, Codex or any MCP client and sign in with an emailed code, Apple, Google or GitHub. The account is free and asks for no payment details. Setup for each client is in the <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud docs</a>.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>
+`;
+---
+<BlogLayout
+  title="Human Approval for AI Agent Actions: Keeping an Approval Record for a Pilot Cloud Node, After Kenya's Regulator Asked for One"
+  description="Human approval for AI agent actions on a Pilot Cloud node: which calls to gate in Claude Code, how to log prompt and outcome, and what the node records."
+  date="November 29, 2026"
+  tags={["pilot-cloud", "mcp", "claude-code", "ai-governance"]}
+  canonicalPath="/blog/human-approval-for-ai-agent-actions-keeping-an-approval-record-for-a-pilot-cloud"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/human-approval-for-ai-agent-actions-keeping-an-approval-record-for-a-pilot-cloud.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
