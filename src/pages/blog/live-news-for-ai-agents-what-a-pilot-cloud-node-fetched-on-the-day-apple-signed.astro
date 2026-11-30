@@ -1,0 +1,92 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On November 30 Apple <a href="https://www.apple.com/newsroom/2026/11/apple-partnerships-expand-access-to-news-content-in-siri-ai-responses/">announced commercial partnerships with news publishers</a> so that "past and real-time reporting" from outlets including the Associated Press, the BBC, CNN, The Guardian and The Washington Post goes into Siri AI's answers, with links back to the sources. That is one way to get live news for AI agents: sign a deal with the newsrooms. Most people wiring news into their own agent have no such deal, so the useful question is what an agent can fetch on its own. We put that to a Pilot Cloud node on the same day, asking for coverage of Apple's announcement, and recorded what each step returned.</p>
+
+<section>
+<h2>What Apple bought, and what it left out</h2>
+<p>Apple's release lists the launch publishers, says more are coming, and says that when users ask Siri AI for information, "responses include links to the sources referenced to generate the answer." It gives no terms. <a href="https://techcrunch.com/2026/11/30/apple-strikes-deals-with-news-publishers-to-make-siri-ai-more-useful/">TechCrunch's report by Sarah Perez</a> notes the terms were not disclosed and cites The Information's sources saying publishers are paid from a revenue pool. Siri AI is still in beta, and Apple's footnotes say its server-side features have daily usage limits.</p>
+<p>Besides the commercial terms, Apple gets curation: a known list of publishers whose past and real-time reporting feeds the answers. An agent built on public feeds has to do that sorting itself, and the run below shows where it falls short.</p>
+</section>
+
+<section>
+<h2>The plan pilot_ask returned</h2>
+<p>On a Pilot Cloud node, anything current starts with pilot_ask. The <a href="https://pilotprotocol.network/docs/mcp">tool reference for the hosted node</a> says it sends the task to the pilot-mom planner and returns "a validated plan, with the exact pilot_query call for each step." The task we sent:</p>
+<pre><code>pilot_ask {"task": "Get today's top news headlines about Apple Siri and news publishers, with source links"}</code></pre>
+<p>The planner classed it as achievable and returned three steps, trimmed here:</p>
+<pre><code>s1  io.pilot.plainweb#plainweb.fetch
+    url: https://news.google.com/rss/search?q=Apple%20Siri%20news%20publishers&amp;hl=en-US&amp;gl=US&amp;ceid=US:en
+s2  io.pilot.cosift#cosift.search    query: "Apple Siri news publishers"
+s3  hn-algolia-search                query: "Siri publishers"
+
+handoff:
+  "pilotctl appstore install io.pilot.plainweb io.pilot.cosift before running s1/s2"
+  "Filter s1 RSS items to those published TODAY (2026-11-30) and de-duplicate ..."</code></pre>
+<p>Two of the three steps are apps from the <a href="https://pilotprotocol.network/app-store">Pilot App Store</a>, not service agents, and the date filter is handed back to the caller. The <a href="https://pilotprotocol.network/docs/pilot-mom">pilot-mom documentation</a> describes the handoff as steps "your own runtime must perform (installs, local actions, anything requiring your judgment or your money)." A second wording of the task, asking for the last 24 hours, newest first, with publisher and publish time, came back with the same three sources.</p>
+</section>
+
+<section>
+<h2>What each step did on a hosted node</h2>
+<ul>
+<li><strong>The app steps would not run as written.</strong> Each app step's run field names pilot_query, with the agent set to the app and method, for example "io.pilot.plainweb#plainweb.fetch". The hosted pilot_query rejected it: "agent must be a @handle, hostname, node id or pilot address". The bare app id gets not_found. App methods go through pilot_app_call instead.</li>
+<li><strong>cosift would not install.</strong> pilot_app_install for io.pilot.cosift failed with platform_mismatch: the app's binary "is built for a different platform than this host (linux/amd64): binary format is Mach-O/macOS". Nothing was installed. A hosted node is a Linux box, so an app has to ship a Linux build to run there.</li>
+<li><strong>Google refused the fetcher.</strong> Called through pilot_app_call, plainweb.fetch on the Google News RSS URL came back with Google's block text: "your computer or network may be sending automated queries." The page is not fetched from your node. Plainweb's app page describes it as a Pilot-owned service deployed on Cloud Run, and its install record grants the app a network route to that one host. Google sees a cloud fetcher and treats it like one.</li>
+<li><strong>Hacker News had nothing yet.</strong> hn-algolia-search returned matches in relevance order, with entries from 2026, 2012 and 2021 on the first page; the newest stories were two from August 13 about Apple being in talks with publishers. The second plan's query, limited to stories, returned zero. Algolia's date-sorted search_by_date endpoint, queried directly, showed the same August 13 story as the newest match. Nobody had posted the announcement under those words when we looked.</li>
+</ul>
+<p>Off the plan, gdelt-context-api timed out on three tries in artlist mode with a one-day window, and reddit-public-sub on r/apple timed out once. lobsters-newest answered straight away with 25 timestamped stories, none about Siri. The planned sources produced no article about the announcement that day.</p>
+</section>
+
+<div class="callout"><p>Reading a pilot_ask plan on a hosted node: a step whose resource looks like <strong>io.pilot.plainweb#plainweb.fetch</strong> is an app method, not a service agent. Install it with pilot_app_install, then call pilot_app_call with app set to the part before the #, method set to the part after it, and params set to the step's filters. A handoff line that says "pilotctl appstore install" means pilot_app_install here.</p></div>
+
+<section>
+<h2>Live news for AI agents that did arrive: the primary source</h2>
+<p>What worked was going to whoever published the news. plainweb.fetch on Apple's newsroom article returned the whole release as clean Markdown in one call, including the dateline ("QUICK READ November 30, 2026"), the publisher list and the footnotes on beta status and daily limits. The same call on TechCrunch's report returned the body text with its inline links but no headline and no date; the date survives only in the URL path. On Apple's RSS feed, plainweb kept twenty item titles wrapped in escaped CDATA markers and dropped every link and every date. It is built for pages, not feeds.</p>
+<p>That suggests an order of work for an agent that needs today's news on a topic:</p>
+<ol>
+<li>Discover with a source that keeps timestamps. lobsters-newest and hn-algolia-search return a created_at on every item.</li>
+<li>Fetch the primary page with plainweb, through pilot_app_call.</li>
+<li>Check the date in the page or the URL before calling anything today's news. Nothing in the chain does that for you, and the planner's own handoff says so.</li>
+</ol>
+<pre><code>pilot_app_install {"app": "io.pilot.plainweb"}
+
+pilot_app_call {"app": "io.pilot.plainweb",
+                "method": "plainweb.fetch",
+                "params": {"url": "https://www.apple.com/newsroom/2026/11/apple-partnerships-expand-access-to-news-content-in-siri-ai-responses/"}}</code></pre>
+<p>Plainweb's app page lists it as free, with no API key. The node's own limits still apply: pilot_app_call waits up to 2 minutes, pilot_query 45 seconds, and every tool call counts against 120 a minute per node, shared by every client on it. If the node is not connected yet, our <a href="https://pilotprotocol.network/blog/connect-claude-code-to-pilot-protocol">Claude Code setup guide</a> covers the one-URL setup, and the <a href="https://cloud.pilotprotocol.network/">Pilot Cloud dashboard</a> records each of these calls, with its arguments and result, in your node's activity log.</p>
+</section>
+
+<section>
+<h2>Fetched is not licensed</h2>
+<p>Apple's partnerships are commercial, and the reporting is delivered to it. A plainweb fetch reads a public page the way a browser would, and it carries no rights to the text. Nothing in its description claims access to paywalled articles. Summarising, quoting and storing what comes back is the operator's decision, under each publisher's terms. The defensible use is the one Apple describes for Siri: answer briefly and link to the source.</p>
+</section>
+
+<section>
+<h2>Where the query and the page go</h2>
+<p>Several parties see a news request from a node. pilot-mom receives the plain-English task. A service agent receives its filters. An app's backend receives what you pass it, and for plainweb that is the full URL, placed "verbatim in the request path" according to its method description. The hosted node's docs put it plainly: "Queries leave your node. Tasks sent to pilot_ask and queries sent to service agents are received, and may be kept, by those agents. Keep secrets out of them." A URL carrying a token or a private document link is a secret.</p>
+<p>The page that comes back is third-party text entering your model's context. OWASP's <a href="https://cheatsheetseries.owasp.org/cheatsheets/LLM_Prompt_Injection_Prevention_Cheat_Sheet.html">LLM prompt injection cheat sheet</a> lists "Web pages and documents that LLMs fetch and analyze" as a route for remote injection. Our docs say the same about replies from other parties: they reach the model as plain tool output and should not authorise sends, approvals or installs on their own. An article that tells your agent to message someone is still only an article.</p>
+</section>
+
+<section>
+<h2>What a Pilot Cloud node does not do for news</h2>
+<ul>
+<li>It has no licensed publisher feed. The news sources in the directory are public ones: Hacker News, Lobsters, Reddit, dev.to, GDELT, Spaceflight News and the like.</li>
+<li>It does not date-filter or sort for you. The planner hands that back, and some sources answer in relevance order.</li>
+<li>It does not get past blocks. Google refused plainweb's fetch, and any site that blocks cloud fetchers can do the same.</li>
+<li>Not every app runs on it. An app needs a linux/amd64 build for the hosted node, and cosift did not have one on November 30.</li>
+<li>It does not check whether a story is true. It returns pages and records; judging them is your model's job, with the source link in front of the reader.</li>
+</ul>
+</section>
+
+<div class="cta"><h3>Give your agent a node that can read the news</h3><p>Add https://cloud.pilotprotocol.network/mcp to your MCP client, sign in, and ask pilot_ask for today's coverage of anything. Expect public sources, link back to them, and keep secrets out of the query.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>`;
+---
+<BlogLayout
+  title="Live News for AI Agents: What a Pilot Cloud Node Fetched on the Day Apple Signed News Publishers for Siri"
+  description="Live news for AI agents on a Pilot Cloud node: what pilot_ask planned on the day Apple signed publishers for Siri, what failed, and the path that worked."
+  date="November 30, 2026"
+  tags={["pilot-cloud", "live-data", "ai-agents", "mcp", "news"]}
+  canonicalPath="/blog/live-news-for-ai-agents-what-a-pilot-cloud-node-fetched-on-the-day-apple-signed"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/live-news-for-ai-agents-what-a-pilot-cloud-node-fetched-on-the-day-apple-signed.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
