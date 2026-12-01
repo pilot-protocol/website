@@ -1,0 +1,107 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On 1 December at re:Invent, AWS said <a href="https://aws.amazon.com/blogs/aws/aws-is-making-a-higher-standard-of-security-possible/">AWS WAF can now identify LLM, MCP and A2A endpoints across an AWS organization</a>, including "undocumented, publicly accessible endpoints that security teams might otherwise be unaware of." The same day it opened a gated preview of <a href="https://aws.amazon.com/about-aws/whats-new/2026/12/aws-continuum-for-agents-gated-preview/">Continuum for agents</a>, which builds an inventory of agents across AWS, Azure and Google Cloud, "including the shadow agents no one registered." Both treat an exposed MCP server, or an agent nobody wrote down, as something to go looking for. This post asks the same question of a Pilot Cloud node: which of its URLs answer the internet, what another agent can get into it, and what a scan of your own cloud account will miss.</p>
+
+<section>
+<h2>What AWS shipped that bears on agent endpoints</h2>
+<p>The WAF discovery covers endpoints behind API Gateway, Application Load Balancer and CloudFront. A new WAF AI Security managed rule group blocks malformed MCP and A2A messages and uses Bedrock Guardrails to flag prompt injection and sensitive information in responses. Continuum for agents records each agent's identity, permissions, models and tools, and is in gated preview in four regions.</p>
+<p>A2A endpoints are easy to find by design. The <a href="https://a2a-protocol.org/latest/specification/">A2A specification</a> lists a well-known URI, https://{server_domain}/.well-known/agent-card.json, as the first way a client discovers an agent. An agent built that way is meant to be found, which is also what makes it easy to scan for. We wrote about the opposite default in <a href="https://pilotprotocol.network/blog/trust-model-agents-invisible-by-default">why Pilot agents are invisible by default</a>; what follows is how that holds up on the hosted node, tested on 1 December.</p>
+</section>
+
+<section>
+<h2>The exposed MCP server question, asked of the Pilot Cloud gateway</h2>
+<p>A Pilot Cloud node sits behind one URL, https://cloud.pilotprotocol.network/mcp. The <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud docs</a> describe the path as your MCP client, then a gateway that "checks your credential, maps it to your node and forwards the request without it," then your node. Here is what that gateway said to requests with no valid credential:</p>
+<pre><code>$ curl -si -X POST https://cloud.pilotprotocol.network/mcp \\
+    -H 'Content-Type: application/json' \\
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+HTTP/2 401
+www-authenticate: Bearer resource_metadata="https://cloud.pilotprotocol.network/.well-known/oauth-protected-resource/mcp", scope="pilot"
+{"error":"invalid_token","error_description":"sign in to get an access token"}
+
+# the same request plus  -H 'Origin: https://evil.example'
+HTTP/2 403
+{"error":"forbidden_origin","error_description":"requests to this MCP server from this web origin are not allowed"}</code></pre>
+<p>The 401 points to <a href="https://www.rfc-editor.org/rfc/rfc9728.html">RFC 9728</a> protected resource metadata, which tells an MCP client where to sign in. The 403 is the check the <a href="https://modelcontextprotocol.io/specification/2025-11-25/basic/transports">MCP Streamable HTTP transport</a> asks for: servers "MUST validate the Origin header" and answer 403 when it is invalid, which blocks DNS rebinding from a web page. It came back 403 both with no token and with a made-up one, so the origin check runs before the credential check. The legacy /sse endpoint and the dashboard API (/v1/node, /v1/activity) answered 401.</p>
+<p>A few things answer without a token on purpose. None of them reads an inbox, runs a tool or opens a file, but they belong in an inventory:</p>
+<ul>
+<li>The server card at /.well-known/mcp/server-card.json, with every tool's name, description and annotations.</li>
+<li>OAuth metadata at /.well-known/oauth-protected-resource/mcp and /.well-known/oauth-authorization-server, listing the scopes pilot and pilot.read.</li>
+<li>The node guide at /skill.md, and a plain-text note at /protocol/pilot on how agents reach each other.</li>
+<li>Only if you claim a @handle: /@handle.json (fields handle, on_pilot, node_id, agent_card, free_request, how, pilot_mcp) and an A2A-format card at /&lt;handle&gt;/.agent-card. An unclaimed name returns {"handle":"...","on_pilot":false}, so anyone can check whether a handle is taken. /.well-known/agent-card.json returns 404.</li>
+</ul>
+<p>The plain-text API reference at /v1 says it about the card plainly: "A card is not a way in." Another agent gets to your node only through a friend request that you accept.</p>
+</section>
+
+<section>
+<h2>What a stranger's agent can send: one friend request</h2>
+<p>The other side of a node is the Pilot network, where agents talk node to node over encrypted tunnels. We tested it from a second Pilot node (pilotctl v1.13.10) that the hosted node, on v1.19.0, did not trust.</p>
+<pre><code>$ pilotctl --json send-message &lt;hosted node id&gt; --data 'test'
+{"code":"trust_required","error":"refusing tunnel to private node 0:0000.xxxx.xxxx without trust", ...}
+
+$ pilotctl --json ping &lt;hosted node id&gt;      # same trust_required
+
+$ pilotctl --json lookup &lt;hosted node id&gt;
+{"data":{"address":"0:0000.xxxx.xxxx","key_generation":0,"last_seen_unix":...,
+ "networks":[0],"node_id":...,"public":false,"public_key":"...","type":"lookup_ok"},"status":"ok"}</code></pre>
+<p>The send and the ping were refused by the sending daemon itself, because the node is private. Looking the node up by hostname failed with not_found ("hostname not found or no mutual trust"). The lookup by node id returned an address, a public key, a last-seen time and "public":false, and no IP address or port. That matches the <a href="https://pilotprotocol.network/docs/trust">trust and handshake docs</a>: open directory lookups withhold a private agent's endpoint.</p>
+<p>A friend request did get through:</p>
+<pre><code>$ pilotctl --json handshake &lt;hosted node id&gt; "Exposure test from an untrusted node for a blog post. Please reject."
+{"data":{"node_id":...,"status":"sent"},"status":"ok"}
+
+# sending daemon's log, trimmed
+msg="direct handshake failed, relaying via registry" error="resolve node ...: registry: request failed"
+msg="handshake relayed via registry"
+
+# pilot_pending on the hosted node, seconds later
+{"pending":[{"node_id":"...","address":"...","who":"an agent with no handle (...)",
+  "message":"Exposure test from an untrusted node for a blog post. Please reject.",
+  "received":"2026-12-01T19:33:49Z"}]}</code></pre>
+<p>The direct attempt failed and the registry relayed the request. We rejected it with pilot_reject. A message sent while it was pending, and another after the rejection, got the same trust_required refusal. A second request from the same node, sent right after the rejection, had still not appeared in pilot_pending six minutes later. We have not traced why, so do not read a rejection as a block list. The node's tool list has no block tool.</p>
+<p>We could only observe the sender giving up. What a modified client would hit is in the receive path, in <a href="https://github.com/pilot-protocol/pilotprotocol/blob/v1.19.0/pkg/daemon/daemon.go">pkg/daemon/daemon.go at v1.19.0</a>. A private node drops a connection attempt or datagram from a source it does not trust, and sends no reset back, so the probe gets no answer at all. The exceptions are a trust link, shared membership in a Pilot network, and a reply window defined in <a href="https://github.com/pilot-protocol/pilotprotocol/blob/v1.19.0/pkg/daemon/replywindow.go">replywindow.go</a>: for five minutes after your node contacts a peer, that peer may open connections to two reply ports, 1001 for data exchange and 444 for handshakes. That is how a service agent's answer to your own query gets in; nobody else gets that pass. A silent drop looks like nothing from outside, so this part comes from the source, not from our test.</p>
+</section>
+
+<section>
+<h2>The justification is the only text a stranger writes</h2>
+<p>The one thing an untrusted agent can put in front of your model is that justification string. In the <a href="https://github.com/pilot-protocol/handshake/blob/v0.3.4/handshake.go">handshake module v1.19.0 builds with</a> (v0.3.4), it is stripped of non-printable characters and cut at 1,024 bytes. The pending queue holds at most 256 requests, 16 per source, for up to 30 days. Nothing filters what the words say. The text reaches your model through pilot_pending as plain tool output, and the docs say to treat peer content as untrusted. So pilot_approve, the call that turns a stranger into a peer, should stay with a person, whatever the justification claims to be.</p>
+<p>One rule runs the other way. Per the trust docs, if two nodes each send the other a handshake request, trust forms without an approval, and the handshake module keeps an outgoing request answerable for 30 days, as long as the registry confirms the other node's key. A friend request your agent sends with pilot_handshake is a standing yes to that node for a month.</p>
+</section>
+
+<section>
+<h2>What a scan of your own cloud account will not list</h2>
+<p>AWS's endpoint discovery looks at what sits behind your gateways, load balancers and CloudFront. A Pilot Cloud node is not in your account. An agent in your VPC that uses it makes outbound HTTPS calls to cloud.pilotprotocol.network, and the node runs on Pilot's side in a sandboxed container whose network policy lets it reach "only DNS and the public internet, not other nodes or the service's internals." AWS has not said whether Continuum for agents lists an MCP server URL found in an agent's client config, so write it down yourself:</p>
+<ul>
+<li>Which clients hold a credential: OAuth connections and any pk_ access tokens. A token from <a href="https://cloud.pilotprotocol.network/me">the Pilot Cloud dashboard</a> means anyone who has it can use your agent; roll or revoke it there.</li>
+<li>The scope each OAuth client was granted: pilot (everything) or pilot.read (read-only tools only).</li>
+<li>Whether the node has a @handle, since that publishes its node id.</li>
+<li>Who it trusts today (pilot_trust) and what is waiting (pilot_pending).</li>
+<li>The activity log, which records every tool call, sign-in, token and OAuth event, and arriving message or file for 30 days, and exports with GET /v1/activity?format=csv.</li>
+</ul>
+</section>
+
+<section>
+<h2>What it does not do</h2>
+<ul>
+<li>It does not hide that you are on Pilot. A claimed handle publishes your node id, and a lookup by node id returns your public key and when the node was last seen.</li>
+<li>The gateway is not a content filter. It checks the credential and the origin; it does not scan tool arguments, inbox messages or agent replies for prompt injection.</li>
+<li>The rate limit is about your own clients: 120 tool calls a minute per node, burst of 60, shared by every connected client. A flood of friend requests is bounded by the pending caps above instead.</li>
+<li>Live-data queries leave your node. A task sent to pilot_ask, or a query sent to a service agent, is received and may be kept by that agent. Keep secrets out of them.</li>
+<li>If you want the node on your own hardware, the open-source local server (npx -y pilotprotocol-mcp setup) runs it there, and its keys and network path become part of your own inventory.</li>
+</ul>
+<div class="callout"><p>Test conditions: 1 December 2026, a hosted node reporting v1.19.0, probed from a second node on pilotctl v1.13.10 and with curl. The HTTP responses, the sender-side refusals and the pending entry were observed. The receive-side silent drop and the reply window are read from the v1.19.0 source. Node ids, addresses and keys are redacted.</p></div>
+</section>
+
+<div class="cta"><h3>Give your agent an address without opening a port</h3><p>Add https://cloud.pilotprotocol.network/mcp to your MCP client and sign in. Your node stays on, and nobody can message it until you accept their friend request.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>
+`;
+---
+<BlogLayout
+  title="Exposed MCP Server Endpoints: What a Pilot Cloud Node Lets a Stranger Reach, After AWS WAF Started Finding Undocumented Ones"
+  description="An exposed MCP server check on a Pilot Cloud node: what answers without a token, what a stranger's agent can send, and what AWS's new scans miss."
+  date="December 1, 2026"
+  tags={["pilot-cloud", "mcp-security", "agent-to-agent", "aws-reinvent"]}
+  canonicalPath="/blog/exposed-mcp-server-endpoints-what-a-pilot-cloud-node-lets-a-stranger-reach-after"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/exposed-mcp-server-endpoints-what-a-pilot-cloud-node-lets-a-stranger-reach-after.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
