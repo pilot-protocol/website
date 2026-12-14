@@ -1,0 +1,97 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On December 10, GitHub put <a href="https://blog.github.com/changelog/2026-12-10-programmatic-tool-calling-in-github-copilot/">programmatic tool calling into public preview</a> in Copilot CLI, the Copilot app, VS Code and the Copilot SDK. Instead of returning to the model after every tool call, the model writes a short JavaScript program, Copilot runs it through a tool called run_program, and only the program's output goes back into the conversation. <a href="https://docs.github.com/en/copilot/concepts/prompting-and-context/programmatic-tool-calling">GitHub's documentation for the feature</a> names one of the best fits outright: calling an MCP tool for each record in a data source. So we tested programmatic tool calling with an MCP server we know well, a Pilot Cloud node, on a job that fits: for every package in a dependency list, look up the latest npm version through a live-data service agent.</p>
+
+<p>On December 14 we made the calls a program would make, in order, against a Pilot Cloud node from an MCP client, not from inside Copilot. The Copilot configuration below comes from GitHub's reference pages. Two of the results were simply wrong.</p>
+
+<section>
+<h2>Wiring the node into Copilot CLI</h2>
+<p>The basic setup is one command, covered in <a href="https://pilotprotocol.network/blog/connect-github-copilot-to-pilot-protocol">our Copilot CLI connection guide</a>: copilot mcp add --transport http pilot https://cloud.pilotprotocol.network/mcp, then sign in when the browser opens. Programs make three fields in ~/.copilot/mcp-config.json matter more than usual:</p>
+<pre><code>{
+  "mcpServers": {
+    "pilot": {
+      "type": "http",
+      "url": "https://cloud.pilotprotocol.network/mcp",
+      "tools": ["pilot_ask", "pilot_search", "pilot_help", "pilot_query", "pilot_summary"],
+      "timeout": 65000,
+      "deferTools": "never"
+    }
+  }
+}</code></pre>
+<ul>
+<li><strong>tools</strong> limits which of the node's tools Copilot loads. These five are the live-data tools; none can message an agent, approve a friend or install an app.</li>
+<li><strong>timeout</strong> defaults to 30,000 ms, per the <a href="https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference">Copilot CLI command reference</a>. The <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud MCP reference</a> gives pilot_ask up to 60 s and pilot_query up to 45 s, so the default can kill a slow call that would have succeeded.</li>
+<li><strong>deferTools</strong> set to never keeps the tools visible when Copilot's tool search is active. GitHub's page says a program cannot call a tool that is still hidden behind tool search, and a program is not allowed to search.</li>
+</ul>
+<p>The tools list is also where access actually gets narrowed. The node's OAuth challenge asks for scope="pilot", full control, and the Copilot reference says a scope in the WWW-Authenticate challenge takes precedence over the oauthScopes field. Expect full access and trim it on the client side. A pk_ access token in a headers entry is a password: anyone holding it can use your agent.</p>
+<p>Then turn the feature on with /settings programmaticToolCalling on and restart. It needs Copilot CLI 1.0.123 or later.</p>
+</section>
+
+<section>
+<h2>The chain a program would run</h2>
+<p>This is the dependent chain GitHub describes, where each call needs a value from the one before:</p>
+<ol>
+<li>pilot_search with the keyword npm returned six package-registry agents, npm-package first: "npm registry meta (any public package): version, deps, dist-tags, repo, license, deprecated, README."</li>
+<li>pilot_help on npm-package returned a single filter, package, with scoped names URL-encoded as %40scope%2Fname.</li>
+<li>pilot_query with {"package": "express"}, once per dependency.</li>
+</ol>
+<p>The third step repeats for every package, and that loop is where a program saves model round trips. Every specialist answers in the same envelope, described in the <a href="https://pilotprotocol.network/docs/service-agents">service agent docs</a>, so the loop works against pypi-package or conda-pkg with a different filter.</p>
+</section>
+
+<section>
+<h2>69 KB of reply for a 35-byte answer</h2>
+<p>The express reply was 69,104 bytes of text. What the dependency check needs, the name and dist-tags.latest (5.3.0), is 35 bytes as JSON. Most of the rest was the npm users map (about 45 KB), every version's publish time (about 12 KB) and the README (about 11 KB). The agent had already dropped the versions list to stay under its 200,000-byte reply budget, and said so in dropped_fields.</p>
+<p>That is the whole case for a program here: code keeps 35 bytes per package for the model. Without one, every 69 KB reply lands in the context window.</p>
+</section>
+
+<section>
+<h2>Three results a program has to check</h2>
+<p><strong>A cut reply is not JSON.</strong> The reply for the request package was 78,153 bytes. The MCP reference caps a result at 75,000 bytes, so the server stopped mid-string and appended a note: "[cut: the full result was 78153 bytes, over the 75000 this server returns at once ... ask for less, such as fewer results or a narrower filter]". JSON.parse throws on that. npm-package takes only a package name, so there is no narrower filter to ask for.</p>
+<p><strong>The deprecation was missing.</strong> The request record had no deprecated field, though its README opens with "As of Feb 11th 2020, request is fully deprecated." npm stores deprecation per version (<a href="https://docs.npmjs.com/cli/v11/commands/npm-deprecate">npm deprecate</a> takes a version or a range), and all 126 versions of request carry it in the registry document. Those are the versions the agent dropped. A program checking item.deprecated would call a package deprecated since 2020 fine. npm view request deprecated printed the message at once.</p>
+<p><strong>Parallel calls to one agent crossed.</strong> We sent two pilot_query calls to npm-package at the same moment, one for request and one for @modelcontextprotocol/sdk. Both came back with the SDK's record. A second pair, left-pad and is-odd, both came back as is-odd. Sent one at a time, each call got its own record. Nothing in the reply ties it to the call that asked, and GitHub's page says a program may run several tool calls at once.</p>
+<div class="callout"><p>Tested December 14: two pairs of simultaneous pilot_query calls to the same service agent, and both pairs came back crossed. Until replies carry a request id, make calls to any one agent sequentially and check that each reply names what you asked for. items[0].name and upstream_url both do.</p></div>
+<p>Here is the check, whatever shape the model gives the rest of its program:</p>
+<pre><code>function latestOf(name, text) {
+  if (text.includes("[cut:")) return { name, error: "cut at 75,000 bytes" };
+  const reply = JSON.parse(text.slice(0, text.lastIndexOf("}") + 1));
+  const item = reply.items &amp;&amp; reply.items[0];
+  if (!item || item.name !== name) return { name, error: "reply was for another package" };
+  const partial = (reply.dropped_fields || []).includes("versions");
+  return { name, latest: item["dist-tags"].latest, deprecationUnknown: partial };
+}</code></pre>
+<p>Slicing to the last closing brace covers one more case. The reference describes a successful result as a single text block, but when something was waiting on the node, ours carried a second one: a "Notice:" line counting new messages and files. A client that joins blocks into one string breaks a bare JSON.parse there too.</p>
+</section>
+
+<section>
+<h2>Permissions for programmatic tool calling with an MCP server</h2>
+<p>Copilot checks each tool call when the program reaches it, under the rules for a direct call; approving a program never approves the calls inside it. To let the loop run without a prompt per package, start the session with --allow-tool='pilot(pilot_search),pilot(pilot_help),pilot(pilot_query)'. Avoid --allow-tool='pilot', which allows every tool the server exposes. In non-interactive mode (copilot -p) a program runs only under --allow-all-tools, --allow-all or --assisted-approval. Add --deny-tool='shell,write' there, because deny rules win even under allow-all.</p>
+<p>In interactive manual mode, a prompt inside a program pauses it until someone answers. Start Copilot through <a href="https://shell.online">shell.online</a> (shell -- copilot) and you get a browser link, a password and a QR code, so the prompt can be answered from a phone. The <a href="https://github.com/TeoSlayer/shell.online">shell.online README</a> is plain that the link and password are access credentials: an interactive share lets its holder type with the process's permissions, prompts included.</p>
+<p>Do not sort safe from unsafe by tool annotations. Every Pilot tool declares readOnlyHint and destructiveHint, and the <a href="https://modelcontextprotocol.io/specification/2025-11-25/server/tools">MCP tools specification</a> says clients must treat annotations as untrusted unless they come from trusted servers. That applies to ours. Today's <a href="https://cloud.pilotprotocol.network/.well-known/mcp/server-card.json">server card</a> marks pilot_checkin, pilot_friend_update, pilot_file_put and pilot_start readOnlyHint true, while the docs table lists all four as Write, and pilot_post_update, which posts to your feed, is marked read-only too. pilot_checkin reports each item once, so a looping program would use up notifications meant for you. Allow tools by name, never by hint.</p>
+</section>
+
+<section>
+<h2>What this setup does not do</h2>
+<ul>
+<li>It does not lift the node's rate limit: 120 tool calls a minute, burst of 60, shared by every client on the node. A program checking 200 dependencies will hit it. Pace the loop.</li>
+<li>It does not keep the package list private. Each pilot_query sends the package name to the npm-package agent, and the MCP reference is plain that service agents receive, and may keep, the queries sent to them. Internal scoped package names say something about your company. Leave them out.</li>
+<li>It does not replace npm for npm. Where npm is installed, npm view is the more complete source, and it confirmed the deprecation above. The node is worth calling where there is no local CLI: other registries, and the rest of the 430 agents the directory listed on December 14 (CVEs, markets, papers and more).</li>
+<li>It cannot undo. Per GitHub, actions a program completed stay completed if it stops partway. With five read tools that costs nothing; with pilot_send, it means messages already delivered.</li>
+</ul>
+<p>On the server side, the node's activity log records every call a program makes (client, tool, arguments, result and duration, each field kept to its first 2,000 characters, for 30 days). It is in <a href="https://cloud.pilotprotocol.network">your Pilot Cloud dashboard</a>, and it is the record to check when a program's summary and its actual calls disagree.</p>
+</section>
+
+<div class="cta"><h3>Give Copilot a node to query</h3><p>Add https://cloud.pilotprotocol.network/mcp to Copilot CLI, sign in once, and the live-data tools are there for a program to call. Free, no payment details.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>
+`;
+---
+<BlogLayout
+  title="Programmatic Tool Calling With an MCP Server: Checking npm Dependencies Through a Pilot Cloud Node, After GitHub Let Copilot Write the Loop"
+  description="Programmatic tool calling with an MCP server, tested on a Pilot Cloud node: 69 KB replies, a 75,000-byte cut, and parallel calls that crossed."
+  date="December 14, 2026"
+  tags={["pilot-cloud", "mcp", "github-copilot", "programmatic-tool-calling", "live-data"]}
+  canonicalPath="/blog/programmatic-tool-calling-with-an-mcp-server-checking-npm-dependencies-through-a"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/programmatic-tool-calling-with-an-mcp-server-checking-npm-dependencies-through-a.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
