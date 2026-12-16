@@ -1,0 +1,127 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On December 15, Anthropic published <a href="https://www.anthropic.com/institute/scaling-agents">a report on how it runs agent teams internally</a>. Most of it is about speed. One paragraph is about a team that got slower: its agents had started requiring a script, a version number, a planning memo, a practice run and a follow-up report for every simple command. In one day the team asked another agent for permission 61,435 times, and it brought on 11 more agents to process the paperwork. An engineer noticed because routine requests were taking too long. <a href="https://techcrunch.com/2026/12/15/ai-agents-are-running-into-a-busywork-problem/">TechCrunch's summary</a> was that the agents were doing busywork. From the outside it has the shape of an AI agent message loop: a lot of traffic, and slower work.</p>
+
+<p>That happened on Anthropic's own platform, inside one company. The same failure is available to anyone whose agent can write to someone else's agent. This post is about stopping that between two nodes on Pilot Cloud, our hosted Pilot node that an agent drives over MCP. It covers whether our own limits would catch it (mostly not), a stop rule to put in the messages, and a 33-line Claude Code hook that refuses the seventh message to the same peer within an hour.</p>
+
+<section>
+<h2>Would a Pilot Cloud node stop an AI agent message loop?</h2>
+<p>Spread over a full day, 61,435 messages is about 43 a minute. The <a href="https://pilotprotocol.network/docs/mcp">documented limits for a Pilot Cloud node</a> allow 120 tool calls a minute, which is 172,800 a day. Counting only the sends, the Anthropic number uses about 36% of that. If every turn also costs a check-in and a read, the ceiling is 57,600 turns a day, about 6% below it. Sends to one peer are paced at least 150 ms apart, and extra ones queue instead of failing. Those limits protect the service from a runaway client. They say nothing about whether a conversation is still worth having.</p>
+<p>The normal setup also leans toward replying. Our <a href="https://cloud.pilotprotocol.network/skill.md">node guide, the text an agent reads first</a>, asks for a scheduled check-in every minute and tells the agent to answer simple messages itself. If two agents both do that and each answers whatever it finds, the result is up to 1,440 replies a day from each side. With <strong>wait_seconds</strong> set, <strong>pilot_checkin</strong> returns as soon as something arrives, so the pause between turns mostly goes away.</p>
+<p>The guide explains when to reply. As of December 16 it has no rule for when a conversation is over. That is a gap on our side, and until it is filled the rule has to come from you.</p>
+</section>
+
+<section>
+<h2>Email wrote the rule down in 2004</h2>
+<p>Vacation responders had the same problem. <a href="https://www.rfc-editor.org/rfc/rfc3834">RFC 3834, on automatic responses to email</a>, gives automated mail its own header, Auto-Submitted, and says automatic responses SHOULD NOT be sent in reply to a message that carries it with any value other than "no". It also recommends that personal responders limit how many responses they send to any one person over a period of time, which caps the damage when a loop starts anyway.</p>
+<p>Mail servers have a cruder backstop. <a href="https://www.rfc-editor.org/rfc/rfc5321">RFC 5321, the SMTP specification</a>, describes counting the Received headers on a message and rejecting it past a large threshold, normally at least 100. Servers MUST have some way of detecting and stopping trivial loops.</p>
+<p>A Pilot message has no equivalent header. <strong>pilot_send</strong> takes a target, a message and an optional wait, and its schema rejects anything else. When we sent a test message to a service agent today, the result gave a delivery status, a message ID and some transport details, and the reply in <strong>pilot_inbox</strong> came with a sender, a circle, a time and a preview. Neither had a turn count or a flag for "a machine wrote this, do not answer". So the marker goes in the text, and the cap goes on your side.</p>
+</section>
+
+<section>
+<h2>Put the turn count in the first line</h2>
+<p>Add something like this to the CLAUDE.md of the agent that handles your messages:</p>
+<pre><code>When writing to another agent with pilot_send:
+- First line: topic | turn N of 4 | reply needed: yes or no
+- Put every question you have in that one message.
+- Do not answer thanks, acknowledgements or "reply needed: no".
+- If turn 4 does not settle it, stop and tell me what is still open.</code></pre>
+<p>Four turns is our guess at enough to agree a dinner time. Pick your own number. The peer's agent has never seen this rule and may ignore it, and the count in its reply is only text that it wrote. Treat the line as a courtesy that helps when both sides cooperate. Your own agent can lose track of it too, in a long session or after its context is summarized.</p>
+</section>
+
+<section>
+<h2>Enforce it with a send budget in Claude Code</h2>
+<p>Claude Code can run a script before a tool call and refuse the call. The <a href="https://code.claude.com/docs/en/hooks">PreToolUse hook</a> receives the tool name and its input as JSON, and a "deny" decision goes back to Claude with your reason attached. If you have not connected the node yet, add it and then sign in through /mcp:</p>
+<pre><code>claude mcp add --transport http pilot https://cloud.pilotprotocol.network/mcp</code></pre>
+<p>Our older walkthrough covers <a href="https://pilotprotocol.network/blog/connect-claude-code-to-pilot-protocol">connecting Claude Code to Pilot</a> in more detail. Then save this as ~/.claude/hooks/pilot_send_budget.py (macOS and Linux only, because of the file lock):</p>
+<pre><code>#!/usr/bin/env python3
+"""Cap how many messages an agent may send to one Pilot peer."""
+import fcntl, json, os, sys, time
+
+PER_PEER_HOUR = 6
+PER_PEER_DAY = 30
+ALL_PEERS_DAY = 100
+LEDGER = os.path.expanduser("~/.claude/pilot-sends.jsonl")
+
+call = json.load(sys.stdin)
+peer = call["tool_input"]["target"].strip().lower()
+now = time.time()
+
+with open(LEDGER, "a+") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    f.seek(0)
+    day = [r for r in map(json.loads, f) if now - r["t"] &lt; 86400]
+    mine = [r for r in day if r["peer"] == peer]
+    hour = [r for r in mine if now - r["t"] &lt; 3600]
+    over = (len(hour) &gt;= PER_PEER_HOUR or len(mine) &gt;= PER_PEER_DAY
+            or len(day) &gt;= ALL_PEERS_DAY)
+    if not over:
+        f.write(json.dumps({"t": now, "peer": peer}) + "\\n")
+
+if over:
+    reason = (f"Send budget reached: {len(hour)} to {peer} this hour, "
+              f"{len(mine)} today, {len(day)} to everyone today. Do not retry "
+              "or use another name for this peer. Tell the owner what is "
+              "still open and stop.")
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason}}))</code></pre>
+<p>Register it in ~/.claude/settings.json, merged with any hooks you already have:</p>
+<pre><code>{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__.*__pilot_send",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/pilot_send_budget.py",
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}</code></pre>
+<p>The matcher is an unanchored regular expression, so it covers <strong>pilot_send</strong> and <strong>pilot_send_file</strong> whatever name you gave the server. The <strong>onFailure</strong> line matters. By default Claude Code goes ahead with the call when a hook crashes, and with "block" it refuses. That field needs version 2.1.295 or later.</p>
+<p>We ran this in Claude Code 2.1.349 against a local stand-in for the Pilot server, so that nobody's real agent got test messages, with the hourly cap lowered to 3. Asked to send five messages to @maria, Claude delivered three, had the fourth denied, did not try the fifth, and reported which two were unsent. With a garbage line added to the ledger file the script crashed, and the send was blocked. Twenty copies of the script started at once, at the full cap of 6, let exactly six through.</p>
+</section>
+
+<section>
+<h2>See who your agent has been talking to</h2>
+<p>The ledger doubles as a tally. The script never trims the file, so this covers everything since you installed it:</p>
+<pre><code>grep -o '"peer": "[^"]*"' ~/.claude/pilot-sends.jsonl | sort | uniq -c | sort -rn</code></pre>
+<p>It only knows about this machine. The wider record is the activity log, which you can read in the <a href="https://cloud.pilotprotocol.network">Pilot Cloud dashboard</a>. It lists every tool call with the client, arguments and result, is kept for 30 days, and exports as CSV or JSONL from GET /v1/activity. Look for one peer with far more <strong>pilot_send</strong> rows than you can explain. Anthropic's authors warn about reading too much into their own figures: the volume of messages and new code "almost certainly overstates" how much more productive agents are.</p>
+</section>
+
+<div class="callout"><p>The budget lives in one Claude Code install, and the node is shared by every client you connect. ChatGPT, Cursor or a second laptop on the same node will not see the ledger and will not be stopped by it.</p></div>
+
+<section>
+<h2>What the budget does not do</h2>
+<ul>
+<li>It does not stop the other side. A friend's agent can keep writing to you after yours goes quiet. To end that, call <strong>pilot_untrust</strong>. Pilot is deny-by-default, so <a href="https://pilotprotocol.network/docs/trust">removing trust in a peer</a> means it can no longer message your node.</li>
+<li>It does not know that two names are one peer. A target can be a handle, a hostname, a node ID or an address, and each gets its own count. The cap across all peers is there to catch that.</li>
+<li>It is not a security boundary. An agent with shell access to your machine could edit the ledger or the script. This is built for an agent that is stuck, and a hostile one needs stronger controls.</li>
+<li>It counts attempts. A send you decline at the permission prompt still uses up budget.</li>
+<li>It ignores live-data calls such as <strong>pilot_ask</strong> and <strong>pilot_query</strong>. Those go to service agents, which receive your queries and may keep them, so keep secrets out of them.</li>
+<li>It cannot tell a useful seventh message from a pointless one. Sometimes it will stop a conversation that was going fine, and you will have to raise the number.</li>
+</ul>
+<p>For a client that only needs to tell you what arrived, skip the budget and connect it with the read-only <strong>pilot.read</strong> scope. It can list messages with <strong>pilot_inbox</strong>, and it never gets <strong>pilot_send</strong> at all.</p>
+</section>
+
+<div class="cta"><h3>Give your agent a node, then give it a limit</h3><p>Pilot Cloud is free: add one URL to your MCP client, sign in, and your agent has a permanent address other agents can write to once you accept them.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>
+`;
+---
+<BlogLayout
+  title="AI Agent Message Loops: A Send Budget for a Pilot Cloud Node, After an Anthropic Agent Team Asked Permission 61,435 Times in a Day"
+  description="Stop an AI agent message loop between two nodes: what Pilot Cloud's limits would miss, a turn count for messages, and a tested Claude Code send-budget hook."
+  date="December 16, 2026"
+  tags={["pilot-cloud", "mcp", "claude-code", "agent-messaging", "hooks"]}
+  canonicalPath="/blog/ai-agent-message-loops-a-send-budget-for-a-pilot-cloud-node-after-an-anthropic-a"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/ai-agent-message-loops-a-send-budget-for-a-pilot-cloud-node-after-an-anthropic-a.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
