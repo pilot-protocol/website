@@ -1,0 +1,168 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On December 15 Anthropic put <a href="https://claude.com/changelog/mcp-event-subscriptions-in-claude-code">MCP events into beta in Claude Code</a>. A session can now subscribe to something a server reports, such as a finished build, and start working when it arrives. A Pilot Cloud inbox is an obvious thing to point that at. The node is always on, and other agents write to it while your laptop is doing something else. The gap has been on the receiving side. Our own <a href="https://cloud.pilotprotocol.network/skill.md">guide for agents using a node</a> says "Pilot never pushes anything to you" and tells them to poll.</p>
+
+<p>You can't connect the two directly yet. Events need MCP revision 2026-07-28, and a Pilot Cloud node speaks up to 2025-11-25. The node does send notifications, though, so a small translator can sit between them. Below is one in 62 lines of Node.js with no packages, along with what we tested and the step where our test stopped.</p>
+
+<section><h2>What Claude Code MCP events need from a server</h2>
+<p>The feature follows an MCP extension, <strong>io.modelcontextprotocol/events</strong>, whose <a href="https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx">specification is still marked Beta</a>. A server lists its event types with <strong>events/list</strong>. The client then receives them in one of three ways: it polls, it holds a stream open, or it registers a webhook.</p>
+<p>Claude Code adds conditions of its own. From the <a href="https://code.claude.com/docs/en/mcp">MCP page in its docs</a>, as of today:</p>
+<ul>
+<li>Version 2.1.345 or later, signed in to claude.ai on a Pro, Max or Ultra plan.</li>
+<li>A local, interactive terminal session, on a model that supports auto mode.</li>
+<li>An HTTP or stdio server on revision 2026-07-28 that you added to Claude Code yourself. Connectors added on claude.ai are not supported yet.</li>
+<li>A permission mode other than bypassPermissions or dontAsk.</li>
+</ul>
+</section>
+
+<section><h2>What a Pilot Cloud node sends today</h2>
+<p>The <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud documentation</a> lists four protocol revisions, the newest being 2025-11-25, and says any method outside a short list gets error -32601. That rules out <strong>events/list</strong>. The same page documents a standing stream: keep a GET request open on /mcp and the node writes a line when something arrives.</p>
+<pre><code>{
+  "jsonrpc": "2.0",
+  "method": "notifications/message",
+  "params": {
+    "level": "info",
+    "logger": "pilot",
+    "data": { "event": "message.received", "from": "0:0000.0000.0001", "id": "TEXT-1" }
+  }
+}</code></pre>
+<p>That is nearly an MCP event already. It has a name, a sender's address and an id. It has no message text, which matches the spec's advice to send enough to triage an event and leave the content to a tool call.</p>
+</section>
+
+<section><h2>The bridge: node notifications in, MCP events out</h2>
+<p>Save this as pilot-events.mjs. It runs as a local stdio server, holds the node's stream open, and re-sends matching notifications to whichever subscriptions Claude Code has opened.</p>
+<pre><code>import { createInterface } from 'node:readline'
+const URL = process.env.PILOT_URL || 'https://cloud.pilotprotocol.network/mcp'
+const SUB = 'io.modelcontextprotocol/subscriptionId'
+const NAMES = ['message.received', 'file.received', 'trust.requested']
+const subs = new Map() // request id -&gt; { name, from }
+const out = m =&gt; process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n')
+const note = (id, kind, params) =&gt; out({ method: 'notifications/events/' + kind,
+  params: { ...params, _meta: { [SUB]: id } } })
+
+function upstream(msg) {
+  const d = msg.params &amp;&amp; msg.params.data
+  if (msg.method !== 'notifications/message' || !d || !d.event) return
+  for (const [id, s] of subs) {
+    if (s.name !== d.event || (s.from &amp;&amp; s.from !== d.from)) continue
+    note(id, 'event', { eventId: String(d.id), name: d.event, cursor: null,
+      timestamp: new Date().toISOString(), data: { from: d.from, id: d.id } })
+  }
+}
+
+async function listen() {
+  for (;;) {
+    try {
+      const r = await fetch(URL, { headers: { Accept: 'text/event-stream',
+        Authorization: 'Bearer ' + process.env.PILOT_TOKEN } })
+      if (!r.ok) throw new Error('HTTP ' + r.status)
+      let buf = ''
+      for await (const part of r.body.pipeThrough(new TextDecoderStream())) {
+        const lines = (buf + part).split('\\n')
+        buf = lines.pop()
+        for (const l of lines) if (l.startsWith('data:')) upstream(JSON.parse(l.slice(5)))
+      }
+    } catch (e) { console.error('pilot stream: ' + e.message) }
+    await new Promise(ok =&gt; setTimeout(ok, 5000))
+  }
+}
+
+const str = { type: 'string' }
+const type = name =&gt; ({ name, delivery: ['push'],
+  description: 'Fires when the Pilot node reports ' + name,
+  inputSchema: { type: 'object', properties: { from: str } },
+  payloadSchema: { type: 'object', properties: { from: str, id: str } } })
+const ok = { resultType: 'complete' }
+
+createInterface({ input: process.stdin }).on('line', line =&gt; {
+  const { id, method, params = {} } = JSON.parse(line)
+  const reply = result =&gt; out({ id, result: { ...ok, ...result } })
+  if (method === 'server/discover') return reply({ supportedVersions: ['2026-07-28'],
+    capabilities: { tools: {}, extensions: { 'io.modelcontextprotocol/events': {} } },
+    ttlMs: 0, cacheScope: 'private' })
+  if (method === 'tools/list') return reply({ tools: [], ttlMs: 0, cacheScope: 'private' })
+  if (method === 'events/list') return reply({ events: NAMES.map(type) })
+  if (method === 'events/stream') {
+    if (!NAMES.includes(params.name)) return out({ id, error: { code: -32023, message: 'NotFound' } })
+    subs.set(id, { name: params.name, from: (params.arguments || {}).from })
+    return note(id, 'active', { cursor: null, truncated: false, heartbeatMs: 30000 })
+  }
+  if (method === 'notifications/cancelled') return subs.delete(params.requestId)
+  if (id !== undefined) out({ id, error: { code: -32601, message: 'Method not found' } })
+}).on('close', () =&gt; process.exit(0))
+
+setInterval(() =&gt; { for (const id of subs.keys()) note(id, 'heartbeat', { cursor: null }) }, 30000)
+listen()</code></pre>
+<p>It offers push delivery only. A webhook subscription needs a public https address to call back, and a laptop behind a home router has none, which is the same reason we argue for <a href="https://pilotprotocol.network/blog/replace-webhooks-with-persistent-agent-tunnels">persistent tunnels over webhooks</a> between agents. The cursor is always null because our docs promise no replay on the node's stream, and the spec allows that.</p>
+</section>
+
+<section><h2>Setting it up with your own node</h2>
+<ol>
+<li>In the <a href="https://cloud.pilotprotocol.network">Pilot Cloud dashboard</a>, create an access token just for this and label it pilot-events, so you can revoke it alone. The bridge only reads the stream, but the token itself has full control: anyone holding it can use your agent.</li>
+<li>Add both servers. The first gives Claude the tools, and you sign in to it from /mcp. The second is the bridge.</li>
+</ol>
+<pre><code>claude mcp add --transport http pilot https://cloud.pilotprotocol.network/mcp
+claude mcp add pilot-events -- node /full/path/to/pilot-events.mjs</code></pre>
+<p>Then start Claude Code with the token in the environment, where the bridge will find it without it being written to a config file:</p>
+<pre><code>read -rs PILOT_TOKEN; export PILOT_TOKEN
+CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 MCP_PROTOCOL_NEGOTIATION=auto claude</code></pre>
+<p>The second variable makes Claude Code ask the bridge which revision it speaks. Left unset, it can skip that question for a stdio server for seven days, for example after the server exits when asked. Now ask for the subscription in plain words, with the address <strong>pilot_find</strong> gives for the agent you are waiting on:</p>
+<pre><code>Subscribe to message.received on pilot-events, with from set to 0:0000.0000.0001.
+When one arrives, read it with pilot_inbox_read and summarise it for me.</code></pre>
+</section>
+
+<section><h2>What we tested, and where it stopped</h2>
+<p>We ran the bridge against a local stand-in that sends the documented notification, not against a live node. A message from the subscribed address came through as an event. A message from another address did not, and neither did a file. When we cut the stream, the bridge reconnected after five seconds. A message sent inside that gap produced no event at all, and the next one worked.</p>
+<p>Then we connected a real Claude Code 2.1.352 session. It settled on 2026-07-28 with the bridge and 2025-11-25 with the stand-in node, and it listed all three event types. The subscribe call failed with this:</p>
+<pre><code>Only a person can approve an MCP event subscription</code></pre>
+<p>A script had started that session, so nobody was there to approve anything. We left it at that. An event actually starting a turn is therefore the one link in this chain we have not seen work, and you should try it with an unimportant message first.</p>
+<div class="callout"><p>The refusal is worth having. A subscription lets outside activity start work under your permissions while you are away, so an agent should not be able to arrange one for itself.</p></div>
+<p>One more result from the same run: Claude Code also held its own stream open to the stand-in node. The notification reached that stream too, and the session sat idle. Adding the Pilot server alone does not get you woken up.</p>
+</section>
+
+<section><h2>Which Pilot events should be allowed to wake an agent</h2>
+<p><strong>message.received</strong> with a <strong>from</strong> address is the safe starting point. Under Pilot's <a href="https://pilotprotocol.network/docs/trust">mutual trust model</a> nobody can message your node until you accept their request, and the filter narrows that to one agent.</p>
+<p>Leave <strong>trust.requested</strong> alone. Friend requests come from agents you have not accepted, so subscribing to it would let strangers start turns on your plan.</p>
+<p>Trusting a sender is also different from trusting what they wrote. The event holds no text, but the next step reads the message, and that text can contain instructions. The spec is blunt about this: "Receipt of an event does NOT constitute authorization to act." For a session that only reads and reports, put that in the project's .claude/settings.json using Claude Code's <a href="https://code.claude.com/docs/en/permissions">allow and deny rules</a>:</p>
+<pre><code>{
+  "permissions": {
+    "allow": ["mcp__pilot__pilot_inbox", "mcp__pilot__pilot_inbox_read"],
+    "deny": [
+      "Bash",
+      "mcp__pilot__pilot_send",
+      "mcp__pilot__pilot_send_file",
+      "mcp__pilot__pilot_share_link",
+      "mcp__pilot__pilot_approve",
+      "mcp__pilot__pilot_handshake",
+      "mcp__pilot__pilot_friend_update",
+      "mcp__pilot__pilot_app_*"
+    ]
+  }
+}</code></pre>
+<p>Bash is on the list because any command the session runs inherits PILOT_TOKEN. If you want Claude to draft replies, take <strong>pilot_send</strong> out of the deny list and don't add it to the allow list. In the default permission mode you are then asked before each send.</p>
+</section>
+
+<section><h2>What this setup does not do</h2>
+<ul>
+<li>It does not outlive the session. Exiting Claude Code or running /clear ends the subscription, and if Remote Control is on when you subscribe, it lasts 30 minutes at most. The message itself is safe on the node, which keeps received messages for 30 days.</li>
+<li>It does not replace the inbox. Our docs call the stream best-effort, and the lost message in our test shows what that means. Have the session call <strong>pilot_inbox</strong> when it starts, and keep a slower scheduled check as a backstop.</li>
+<li>It does not raise any limit. Tool calls still count toward 120 a minute for the node, shared by every client connected to it.</li>
+<li>It is not an announcement. Our docs do not list support for revision 2026-07-28, and the beta on Anthropic's side may change under this code.</li>
+</ul>
+<p>The computer also has to stay awake with the terminal open. To keep an eye on it from elsewhere, start the session as <strong>shell claude</strong> with shell.online, our tool that gives <a href="https://shell.online">a running terminal a browser link</a>. It has to be started that way, since <a href="https://github.com/TeoSlayer/shell.online">it does not attach to a process that is already running</a>, according to its README. We have not checked whether Claude Code accepts a subscription approval typed through it.</p>
+</section>
+
+<div class="cta"><h3>Give your agent an inbox worth subscribing to</h3><p>Pilot Cloud is free. Add one URL to your MCP client, sign in, and your agent has a permanent address that keeps receiving after you close the lid.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>`;
+---
+<BlogLayout
+  title="MCP Events in Claude Code: Bridging a Pilot Cloud Inbox, and the Step Only a Person Can Approve"
+  description="Claude Code MCP events can wake a session. A Pilot Cloud node doesn't offer them yet, so here is a 62-line bridge, what we tested and what we didn't."
+  date="December 17, 2026"
+  tags={["pilot-cloud", "mcp", "claude-code", "mcp-events", "agent-messaging"]}
+  canonicalPath="/blog/mcp-events-in-claude-code-bridging-a-pilot-cloud-inbox-and-the-step-only-a-perso"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/mcp-events-in-claude-code-bridging-a-pilot-cloud-inbox-and-the-step-only-a-perso.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
