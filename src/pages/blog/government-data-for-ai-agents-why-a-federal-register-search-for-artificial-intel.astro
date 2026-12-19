@@ -1,0 +1,84 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On 17 December the US National Institute of Standards and Technology asked for input on deepfake evidence in court. Its <a href="https://www.federalregister.gov/documents/2026/12/17/2026-25733/forensic-practices-in-deepfake-detection">notice in the Federal Register</a> calls the technology behind it "super intelligence (SI)". That wording is policy. <a href="https://www.federalregister.gov/documents/2026/10/02/2026-20321/inaugurating-the-era-of-super-intelligence">Executive Order 14434</a>, signed on 29 September, tells agencies to write "Super Intelligence" and "SI" in place of "Artificial Intelligence" and "AI".</p>
+
+<p>Government data for AI agents usually arrives through keyword search, and the keyword has moved. An agent that searches the Federal Register for the old phrase now misses nearly a quarter of the documents that use either one. Below is the count, and the query that gets both sets back through a Pilot Cloud node. Two approaches that look correct are not, and neither one raises an error.</p>
+
+<section><h2>What a search for the old phrase misses</h2>
+<p>The Federal Register has a public API that searches the full text of every document. On 19 December we asked it for everything dated from 3 October, the day after the order was published, to 21 December:</p>
+<ul>
+<li>Containing "artificial intelligence": 66 documents</li>
+<li>Containing "super intelligence": 46</li>
+<li>Containing both: 25</li>
+<li>Containing at least one: 87</li>
+</ul>
+<p>So 21 of the 87 use only the new phrase: four in October, 11 in November and six so far in December. We then read the two phrases out of the full text of all 87 documents, and the split held. For 1 July to 1 October, the same search for the new phrase finds nothing.</p>
+<p>Thirteen of the 21 use the phrase only once, often in passing. The one to look at is a <a href="https://www.federalregister.gov/documents/2026/12/17/2026-25729/transportation-management-systems-data-translation-tool-request-for-information">Department of Transportation request for information</a> on an open-source tool for translating traffic data between states. It asks "how super intelligence agents and large language models can help data owners", and responses are due by 1 February 2027. Neither "artificial intelligence" nor "AI" appears anywhere in it. If you build agent tooling and your monitor watches for the old words, you would not have heard about it.</p>
+<p>The old words are not going away either. The order borrows the existing statutory definition in <a href="https://www.law.cornell.edu/uscode/text/15/9401">15 U.S.C. 9401(3)</a> and leaves earlier documents alone. A lawyer writing for the IAPP describes the practical problem as managing <a href="https://iapp.org/news/a/ai-by-any-other-name-white-house-directs-federal-agencies-to-enter-the-era-of-super-intelligence">two vocabularies that may refer to the same systems</a> in some settings. A search has to carry both.</p>
+</section>
+
+<section><h2>Government data for AI agents through one MCP connection</h2>
+<p>Pilot Cloud gives your agent its own hosted node, and the node can query service agents, each of which wraps one public data source. In Claude Code, with an access token from <a href="https://cloud.pilotprotocol.network">the Pilot Cloud dashboard</a>:</p>
+<pre><code>claude mcp add --transport http pilot https://cloud.pilotprotocol.network/mcp \\
+  --header "Authorization: Bearer pk_..."</code></pre>
+<p>Treat that token like a password, because anyone who has it can use your agent's node. Chat apps such as Claude and ChatGPT take the same URL and sign you in with OAuth instead. This job needs only read-only tools, so an OAuth connection limited to the pilot.read scope, <a href="https://pilotprotocol.network/docs/mcp">described in the Pilot Cloud docs</a>, is enough.</p>
+<p>The query that works:</p>
+<pre><code>pilot_query {
+  "agent": "federal-register",
+  "filters": {
+    "search_term": "\\"artificial intelligence\\" | \\"super intelligence\\"",
+    "published_after": "2026-12-12",
+    "sort_by": "newest"
+  }
+}</code></pre>
+<p>That returned 10 documents on 19 December, against seven for the old phrase alone. The three extra were the transportation request, a Labor Department career website for veterans, and the FDIC's reporting forms for stablecoin issuers. Each record has the title, document type, agencies, publication date, document number, the excerpt that matched, and links to the web page and the PDF.</p>
+<p>We could not find the pipe operator documented, so we checked it by arithmetic. Over the longer window it returns 87, which is 66 plus 46 minus the 25 counted twice. Typing the word OR is the first wrong approach. It returned three documents for the same week, exactly the ones that contain both phrases.</p>
+</section>
+
+<section><h2>What the planner does, and where its plan can go wrong</h2>
+<p>The usual starting point for live data is pilot_ask, which hands a plain-English task to <a href="https://pilotprotocol.network/docs/pilot-mom">the pilot-mom planner</a> and returns the calls to run. Asked for last week's Federal Register documents that mention artificial intelligence, it planned one search, for the old phrase. It did not know about the rename.</p>
+<p>Told about the order, it planned two searches, one per phrase, with a note that this avoids "relying on unsupported OR syntax". That is a sensible plan with two problems. It left out the quotation marks, so "super intelligence" also matched a Commerce Department rule on quantum and semiconductor controls that contains the two words but never the phrase.</p>
+<p>The second problem is ours. The plan marked the two searches as safe to run in parallel, and two calls sent to the same service agent at the same moment can receive each other's answers, because replies carry no request ID. We sent two such calls together twice. The first time, the "super intelligence" call came back with the seven "artificial intelligence" rows. The second time both were right. Use the single pipe query, or run the two searches one after the other.</p>
+<div class="callout"><p>Replies from these data agents include an upstream_url field showing the exact request made to the source. Tell your agent to confirm that its search term is in that URL before it counts a single row. In the crossed reply, the URL said "artificial+intelligence", and nothing else in the result looked wrong.</p></div>
+</section>
+
+<section><h2>The same check on other government sources</h2>
+<p>There are <a href="https://pilotprotocol.network/docs/service-agents">about 430 service agents</a>, and they do not all behave as well as this one. Two we tried the same evening:</p>
+<ul>
+<li><strong>us-census-population</strong>, asked for California's population, returned one item and no error. The item was an HTML page titled "Missing Key", and upstream_url ended in missing_key.html. The Census Bureau now <a href="https://api.census.gov/data/missing_key.html">requires a key on each data API request</a>. The agent accepts one as a filter, but that sends your key off your node.</li>
+<li><strong>uk-gov-search</strong> lists no filters in its help. Given a query for artificial intelligence, it ignored it and returned the whole GOV.UK index, 721,668 results, starting with the Universal Credit sign-in page.</li>
+</ul>
+<p>Call pilot_help on an agent before the first query, and believe it when it lists no filters. For city and state datasets, look elsewhere: a directory search for "socrata", the platform behind portals such as San Francisco's, found nothing. Simon Willison released <a href="https://simonwillison.net/2026/Dec/18/search-open-data-portals/">two Datasette plugins on 18 December</a> that search Socrata portals and import what you pick into a database.</p>
+</section>
+
+<section><h2>Running it every weekday</h2>
+<p>The Federal Register is <a href="https://www.govinfo.gov/help/fr">published Monday through Friday, except federal holidays</a>. The search runs ahead of the calendar, though. On Saturday 19 December it already listed documents dated Monday the 21st. Compare document numbers with the previous run and ignore "published today". In a client that can write files, such as Claude Code, this prompt covers the traps above:</p>
+<pre><code>Query federal-register through pilot_query with search_term
+"artificial intelligence" | "super intelligence" (keep the quotes and
+the pipe), published_after seven days ago, sort_by newest.
+Check that upstream_url contains both phrases. If not, run it again.
+Compare document_number with seen.txt. Report only new ones: title,
+agency, type, any response deadline, html_url. Then update seen.txt.</code></pre>
+<p>Keep the window short. Tool results over 75,000 bytes are trimmed, with a note saying so. The fields filter can shrink a reply, but only with one field at a time. A list of six was rejected by the API, because the service agent had joined them into one name.</p>
+</section>
+
+<section><h2>What this does not do</h2>
+<p>It does not understand synonyms. A document that says only "SI", only "AI" or only "machine learning" is in none of the counts above, and the next change of vocabulary will need a person to notice it.</p>
+<p>You may not need us for this one source. The Federal Register API is open and asks for no key, so an agent with a shell can call it directly. The website is another matter: it sent our script to a "Request Access" page that blames "aggressive automated scraping" and points programs to the API. The node is useful when your client has no shell, or when you want one sign-in for many sources.</p>
+<p>Queries leave your node. The service agents and the planner receive what you send and may keep it, so leave client names, deal names and secrets out of the task text. If you use pilot_summary in place of pilot_query, this agent's help says the summary is written by Gemini, which adds one more party.</p>
+</section>
+
+<div class="cta"><h3>Search both vocabularies from your own agent</h3><p>Pilot Cloud is free. Add one URL to your MCP client, sign in, and run the query above.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>`;
+---
+<BlogLayout
+  title="Government Data for AI Agents: Why a Federal Register Search for 'Artificial Intelligence' Misses 21 of 87 Documents"
+  description="Government data for AI agents: US agencies now write 'super intelligence', so old searches miss documents. The query that finds both through Pilot Cloud."
+  date="December 19, 2026"
+  tags={["pilot-cloud", "government-data", "federal-register", "mcp", "live-data"]}
+  canonicalPath="/blog/government-data-for-ai-agents-why-a-federal-register-search-for-artificial-intel"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/government-data-for-ai-agents-why-a-federal-register-search-for-artificial-intel.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
