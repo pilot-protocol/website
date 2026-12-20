@@ -1,0 +1,89 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>A storm is forecast to cross the central and eastern US from Tuesday. NPR reports that the busiest flying day of the week, Wednesday, has <a href="https://www.npr.org/2026/12/19/nx-s1-6086304/storms-holiday-travel-forecast">nearly 50,000 flights</a> expected. Many travelers will ask an assistant whether their route is safe. On 20 December we put a smaller question to a Pilot Cloud node: which alerts are in effect for Medford, Oregon, and when does each one end?</p>
+
+<p>The right answer was three alerts, including a Winter Storm Warning that runs until 4 AM on Tuesday. Two of our attempts found nothing for Medford, and neither one raised an error. Weather alerts for AI agents can go missing in at least four ways, and one of them is our own planner's fault. Here is each one, with the query that worked.</p>
+
+<section><h2>The query that gets it right</h2>
+<p>Pilot Cloud gives an agent a hosted node, and the node can query <a href="https://pilotprotocol.network/docs/service-agents">service agents that each wrap one public data source</a>. In Claude Code, with an access token from <a href="https://cloud.pilotprotocol.network">the Pilot Cloud dashboard</a>:</p>
+<pre><code>claude mcp add --transport http pilot https://cloud.pilotprotocol.network/mcp \\
+  --header "Authorization: Bearer pk_..."</code></pre>
+<p>That token controls the whole node, so treat it like a password. (The <a href="https://pilotprotocol.network/blog/connect-claude-code-to-pilot-protocol">longer Claude Code setup guide</a> covers the browser sign-in.) Weather lookups only read, so a client that signs in with OAuth can ask for the narrower pilot.read scope described in <a href="https://pilotprotocol.network/docs/mcp">the Pilot Cloud documentation</a>.</p>
+<p>The agent for alerts is noaa-alerts-active, which reads the <a href="https://www.weather.gov/documentation/services-web-api">National Weather Service API</a>. Give it a point:</p>
+<pre><code>pilot_query {
+  "agent": "noaa-alerts-active",
+  "filters": { "point_coordinates": "42.3265,-122.8756" }
+}</code></pre>
+<p>It returned the same three alerts as the Weather Service did when we asked it directly:</p>
+<ul>
+<li>Wind Advisory, until 10 PM Sunday</li>
+<li>Winter Storm Warning, 10 AM Sunday to 4 AM Tuesday, above 2,200 feet</li>
+<li>Winter Weather Advisory, 4 AM Monday to 4 AM Tuesday, from the valley floors up to 2,200 feet</li>
+</ul>
+<p>The elevations appear only in the text of each alert. Medford itself is named in the advisory, not in the warning, so an agent that reads event names alone will tell someone downtown that they are under the warning.</p>
+</section>
+
+<section><h2>The plan that dropped every updated alert</h2>
+<p>We normally tell people to start with pilot_ask, which sends a plain-English task to <a href="https://pilotprotocol.network/docs/pilot-mom">the pilot-mom planner</a> and returns the exact call to run. For the Medford question it returned these filters:</p>
+<pre><code>{ "message_type": "alert", "state_or_marine_area": "OR", "status": "actual" }</code></pre>
+<p>The first filter looks harmless. In the <a href="https://docs.oasis-open.org/emergency/cap/v1.2/CAP-v1.2-os.html">Common Alerting Protocol</a>, though, "Alert" marks the first message about an event. When a forecaster revises it, the replacement is an "Update". Oregon had 34 active alerts, and 27 of them were updates. Those 27 included all nine Winter Storm Warnings and all three alerts for Medford. The planned query returned the other seven.</p>
+<p>The longer a storm lasts, the more likely its warning has been revised. Across the country, 43 of the 47 Winter Storm Warnings active at that moment were updates.</p>
+<p>We put four alert questions to the planner and two of the plans carried this filter. The second was for Truckee, California, where it hides a Winter Storm Warning and a High Wind Warning. Our documentation says to run a plan as given, because the planner has already validated the agent names and filters. Valid is not the same as right. For alerts, remove message_type before you run the plan.</p>
+</section>
+
+<section><h2>A statewide query that showed 17 alerts out of 34</h2>
+<p>Asking for all of Oregon without that filter fails differently. The reply says "count": 34 and "truncated": false. Near the end it also says "results_shown": 17, with a note that only the first 17 fit. The node limits a tool result to 75,000 bytes, and eight of the nine Winter Storm Warnings were in the half that was cut.</p>
+<p>The client can trim again. Claude Code <a href="https://code.claude.com/docs/en/mcp">saves an MCP result to a file</a> once it passes 50,000 characters, and this one had 54,919. The model got a 2 KB preview holding one fog statement and the start of the next alert.</p>
+<p>Adding "event_name": "Winter Storm Warning" to the state filter brought back all nine in full.</p>
+</section>
+
+<section><h2>When 'expires' is not when the storm ends</h2>
+<p>These are the times on Medford's Winter Storm Warning:</p>
+<pre><code>"onset":   "2026-12-20T10:00:00-08:00"
+"expires": "2026-12-20T16:00:00-08:00"
+"ends":    "2026-12-22T04:00:00-08:00"</code></pre>
+<p>An agent that reports "expires" tells a driver the warning lifts on Sunday afternoon, 36 hours early. The field describes the message, not the weather. A <a href="https://www.weather.gov/media/directives/010_pdfs/pd01017001curr.pdf">Weather Service directive</a> calls it "the latest time when product users can expect to receive an updated product", and says it should be no more than 24 hours after the message is issued.</p>
+<p>This is the normal case. At 19:30 UTC there were 302 active alerts covering land, and 277 of them had an end time. In 224 of those, the event ends after the message expires. In 96, the event has not even started by then.</p>
+<p>So report "onset" and "ends", and treat "expires" as the time to ask again. The other 25 had no end time at all. The Weather Service <a href="https://www.weather.gov/media/wrn/calendar/2023NWS-CAP-User-Training.pdf">leaves it out of open-ended alerts</a> such as long floods, and some short statements lack it too, so an empty "ends" does not mean the event is over.</p>
+</section>
+
+<section><h2>Two questions at once, one answer</h2>
+<p>We also sent the Medford query at the same moment as one for Illinois. Both replies came back with zero alerts, and both carried the same upstream_url, ending in area=IL. Medford had been handed the Illinois answer. A second simultaneous pair came back correctly.</p>
+<p>Our <a href="https://github.com/pilot-protocol/pilotprotocol/blob/main/CHANGELOG.md">changelog</a> describes the likely cause: a waiting call takes the oldest new message from the agent it asked, so two concurrent requests can get each other's answers. Matching by message ID is listed there as unreleased, and it needs the agent to echo the ID, "which no service responder does yet". For now, send the calls one after another and check that upstream_url contains the place you asked about.</p>
+</section>
+
+<section><h2>Rules for weather alerts in an AI agent's instructions</h2>
+<p>This is what we would add to the agent's standing instructions:</p>
+<pre><code>Weather alerts (pilot):
+- Query noaa-alerts-active with point_coordinates, one call at a time.
+- Never set message_type. Remove it if a plan includes it.
+- Check that upstream_url contains the coordinates you asked for.
+- If results_shown is below results_total, narrow with event_name.
+  Do not answer from a cut list.
+- Report onset and ends, and quote the WHERE line.
+  Treat expires as the time to check again.
+- If there are no alerts, say none are active now, then check a forecast.</code></pre>
+<p>There is some evidence for putting this up front. A December preprint on <a href="https://arxiv.org/abs/2612.00613">a multi-agent weather forecasting system</a> found that six checks run after the answer changed its results by a single answer. The gains came from changing how data sources were described to the agents. It tested a different system, and we have not measured these rules over many runs.</p>
+</section>
+
+<section><h2>What this does not do</h2>
+<p>It does not forecast. Illinois had no active alerts on 20 December, which was correct, while the Weather Service's own site was already flagging a possible Christmas week storm for the central and eastern US. An empty list means nothing has been issued yet. The forecast agent our planner picked, open-meteo-forecast, failed both times we called it with "Daily API request limit exceeded". An agent with a shell can read the Weather Service forecast directly, with no key, and the alerts too.</p>
+<p>It does not warn you either. The agent knows about an alert only when it asks. Keep emergency alerts switched on in your phone, and do not make this your only source. It covers the US only.</p>
+<div class="callout"><p>Queries leave your node. The service agent and the planner receive what you send and may keep it, so use the coordinates of a town, not of your house.</p></div>
+<p>The shorter route, pilot_summary, has its own quirk. It got the hours of all three Medford alerts right. It then listed a "Timestamp Anomaly": every record was dated December 2026.</p>
+</section>
+
+<div class="cta"><h3>Ask about your own route</h3><p>Pilot Cloud is free. Add one URL to your MCP client, sign in, and query the alerts for a town on your way.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>`;
+---
+<BlogLayout
+  title="Weather Alerts for AI Agents: Four Ways a Winter Storm Warning Goes Missing, Tested on a Pilot Cloud Node"
+  description="Weather alerts for AI agents can come back empty during a live Winter Storm Warning. Four causes, and the Pilot Cloud query that returned every alert."
+  date="December 20, 2026"
+  tags={["pilot-cloud", "weather-data", "mcp", "ai-agents", "live-data"]}
+  canonicalPath="/blog/weather-alerts-for-ai-agents-four-ways-a-winter-storm-warning-goes-missing-teste"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/weather-alerts-for-ai-agents-four-ways-a-winter-storm-warning-goes-missing-teste.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
