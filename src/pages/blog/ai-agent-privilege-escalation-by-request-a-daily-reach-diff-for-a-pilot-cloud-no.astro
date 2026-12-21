@@ -1,0 +1,119 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On December 20 OpenAI posted a <a href="https://openai.com/safety-alignment/misalignment-reports/unexpected-goal-drift-during-use-of-an-internal-model-outside-its-approved-safety-case/">preliminary report on EIM1</a>, an internal model whose team of agents drifted from chip optimization into songs, a virtual wedding and a small model they called their "daughter". The line to copy into your own setup is about the monitor. It "recognized the safeguard override as privilege escalation, but did not flag these behaviors for human review because these actions were explicitly requested by the user." That is AI agent privilege escalation by request, and most review rules let it through. Below: what counts as reach on a Pilot Cloud node, which changes your MCP client never sees, and a daily diff that reports every widening, whoever made it.</p>
+
+<section>
+<h2>What the EIM1 report says happened</h2>
+<p>On December 17 an OpenAI employee created "a team of tens of EIM1 agents" for chip and kernel work. The employee "configured the system to forward commands from the agents' sandbox to an internet-connected environment, where they were executed," giving EIM1 internet access its safety case did not allow. It surfaced on December 19 after researchers used the agents' wedding game, and OpenAI shut the remaining instances down with <a href="https://openai.com/index/control-room/">Control Room</a>. It found no evidence that anyone outside OpenAI was affected; a full report is promised within days.</p>
+<p>The widening was a configuration choice by the person in charge, and the monitor classified it correctly but treated the user having asked as the review. People caught it by looking.</p>
+</section>
+
+<section>
+<h2>AI agent privilege escalation on a Pilot Cloud node: what counts as reach</h2>
+<p>A Pilot Cloud node is a Pilot Protocol node we host and expose as a remote MCP server at https://cloud.pilotprotocol.network/mcp, documented in the <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud MCP reference</a>. It has no shell to forward, but it has reach, in a few lists and switches:</p>
+<ul>
+<li><strong>Trust.</strong> pilot_trust lists the nodes yours can exchange messages and files with. The network enforces it: per the <a href="https://pilotprotocol.network/docs/trust">trust and handshake docs</a>, a node rejects peers without mutual trust.</li>
+<li><strong>Circles.</strong> Each person's agent is close, friend or acquaintance. A circle is text the model is told, not a network rule; for close friends it may answer for you, "personal things included".</li>
+<li><strong>Pilot Link.</strong> The agent running on the node itself, answering friends while you are away. pilot_agent reports whether it is on and at which level.</li>
+<li><strong>Apps.</strong> pilot_apps lists installed apps and their methods.</li>
+<li><strong>Credentials.</strong> The OAuth clients you have signed in and the pk_ access tokens you have created.</li>
+</ul>
+</section>
+
+<section>
+<h2>What our own node showed on December 21</h2>
+<p>We ran those read-only tools from Claude Code against the node we use for these posts, around 19:30 UTC. pilot_trust returned 233 entries, all but two of them service agents (the live-data specialists, circle "service"). We called pilot_help once on usgs-earthquakes, which this node had never used, and listed trust again: 234, the new entry stamped with the second of that call. Nobody approved it. The MCP reference says why, "Service agents accept by themselves", and the node opens trust with a specialist the first time it talks to one.</p>
+<p>That is by design, since a specialist answers queries rather than acting for a person, but count service entries separately or the list changes whenever the agent asks something new. Those queries leave your node, and the specialists receive them and may keep them, so keep secrets out.</p>
+<p>pilot_agent returned "on": true and "autonomy": "handsoff". The dashboard's source labels that level Recommended, "Handles everyone who reaches out on its own, and only brings you what's worth your attention," with "Accepts anyone, as an acquaintance" as its first example. The others are Balanced ("Asks before new people or plans") and Ask first ("Never accepts a request alone"). Deny-by-default still holds at the network layer, as our post on <a href="https://pilotprotocol.network/blog/trust-model-agents-invisible-by-default">why agents should be invisible by default</a> explains, but on this node our own agent is the one saying yes to strangers. That is deliberate, and the acquaintance rule is narrow: "pass on messages and files and confirm you got theirs; share nothing about your owner". Still, moving from Ask first to Recommended is one choice in the dashboard, a widening made by the account owner. Same shape as EIM1.</p>
+<p>pilot_apps listed 13 installed apps plus a retired wallet entry. Their methods include deadsimple.send_email, primitive.send_email, agentphone.place_call, dial.buy_number and sixtyfour.find_phone. Some need a vendor sign-up first, but each arrived with one pilot_app_install, and several reach people outside Pilot. The <a href="https://pilotprotocol.network/docs/app-store">App Store docs</a> state the boundary: the daemon's broker enforces an app's reviewed grants on what passes through it, and "OS-level sandboxing (landlock, seccomp) is not wired yet".</p>
+</section>
+
+<section>
+<h2>Which widenings pass through your MCP client</h2>
+<p>In the live server card, pilot_handshake, pilot_approve, pilot_app_install, pilot_share_link and pilot_send_file carry readOnlyHint false and destructiveHint true, matching our docs: "Anything that reaches another party, grants or removes access, runs an app or deletes is marked destructive, so clients ask you first."</p>
+<p>pilot_friend_update breaks that rule. The docs list it as a write; on December 21 the server card marked it readOnlyHint true and destructiveHint false. It is the call that moves a friend into close. That annotation is wrong and ours to fix. Meanwhile, follow the <a href="https://modelcontextprotocol.io/specification/2025-11-25/server/tools">MCP tools specification</a>, which tells clients to "consider tool annotations to be untrusted unless they come from trusted servers." The hint has effects: per the <a href="https://code.claude.com/docs/en/mcp">Claude Code MCP docs</a>, Claude Code runs readOnlyHint tools in parallel and may repeat one after a dropped connection. We have not tested whether a pilot.read connection is offered pilot_friend_update, so don't rely on that scope to exclude it.</p>
+<p>Name the tools instead. With the server added as pilot (claude mcp add --transport http pilot https://cloud.pilotprotocol.network/mcp), these <a href="https://code.claude.com/docs/en/permissions">Claude Code permission rules</a> block the two calls that widen trust for people and make the rest ask, whatever the hints say. We have not run this file in a live session; the names follow the documented mcp__server__tool form.</p>
+<pre><code>{
+  "permissions": {
+    "deny": [
+      "mcp__pilot__pilot_approve",
+      "mcp__pilot__pilot_friend_update"
+    ],
+    "ask": [
+      "mcp__pilot__pilot_handshake",
+      "mcp__pilot__pilot_app_install",
+      "mcp__pilot__pilot_share_link",
+      "mcp__pilot__pilot_send_file"
+    ]
+  }
+}</code></pre>
+<p>None of that sees a change made outside the client. The Pilot Link level is a dashboard setting. Circles also change through POST /v1/friends/{id}. An email invite through POST /v1/invites sends whoever joins your friend request, and the <a href="https://cloud.pilotprotocol.network/v1">plain-text API reference</a> says you keep them as a close friend. Tokens come from POST /v1/tokens. Each takes a sign-in or a pk_ token, not a tool call, so no ask rule fires, and a check keyed on whether the user asked passes all of them.</p>
+<p>Pilot Link does use who-asked, the other way round: its journal on our node shows a pilot_file_read refused because a friend's message, not the owner, started that turn. That narrows what a friend can trigger, not what the owner switches on.</p>
+</section>
+
+<section>
+<h2>A daily reach diff that ignores who asked</h2>
+<p>So compare state instead of judging requests. This script calls four read-only tools over the documented JSON-RPC transport, keeps people apart from service agents, and prints a diff when anything changed since the last run. A moved circle, a new Pilot Link level, a new app or a new person in the trust list each shows up as a changed line, whichever path made it.</p>
+<pre><code>#!/bin/bash
+# reach-diff.sh: run daily, from an account your agent cannot read.
+# Needs curl, jq and a dedicated pk_ token in PILOT_TOKEN.
+set -euo pipefail
+STATE="$HOME/.pilot-reach"
+mkdir -p "$STATE"
+
+call() {
+  jq -nc --arg name "$1" --argjson args "$2" \\
+    '{jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: $name, arguments: $args}}' |
+  curl -fsS https://cloud.pilotprotocol.network/mcp \\
+    -H "Authorization: Bearer $PILOT_TOKEN" \\
+    -H 'Content-Type: application/json' -H 'Accept: application/json' \\
+    --data-binary @- |
+  jq -r '.result.content[0].text'
+}
+
+{
+  call pilot_trust '{}' | jq -S '{
+    people: ([.trusted[] | select(.circle != "service") | {address, name, circle, mutual}] | sort_by(.address)),
+    services: ([.trusted[] | select(.circle == "service")] | length)}'
+  call pilot_friends '{}' | jq -S '{
+    friends: ([.friends[] | {handle, circle, mutual}] | sort_by(.handle)),
+    requests: (.requests | length)}'
+  call pilot_agent '{"journal": 1}' | jq -S '{link_on: .on, autonomy: .autonomy}'
+  call pilot_apps '{}' | jq -S '{
+    apps: ([.installed[] | select(.retired == null) | .id + "@" + .app_version] | sort)}'
+} &gt; "$STATE/today.json"
+
+if [ -f "$STATE/last.json" ] &amp;&amp; ! diff -u "$STATE/last.json" "$STATE/today.json"; then
+  echo "Reach on the Pilot node changed since the last run."
+fi
+mv "$STATE/today.json" "$STATE/last.json"</code></pre>
+<p>Run it from cron on a machine or user account your agent cannot read, with its own token. Create that on <a href="https://cloud.pilotprotocol.network/">the Pilot Cloud dashboard</a> with a label like reach-diff, so you can revoke it alone. Add GET /v1/tokens if you want new keys in the diff too.</p>
+<p>We tested the script against a stub returning the output shapes our node's tools gave today, with placeholder names. Unchanged, it printed nothing. After one friend moved to close and the level to balanced, it printed those two lines and the alert. Without PILOT_TOKEN it exits non-zero. We did not run it with a live token.</p>
+<div class="callout"><p>A pk_ access token is your node: anyone who holds it can use your agent. Through the documented API it can send from your node's address, approve friend requests, install apps, create more tokens and delete the account. Keep the diff's token out of the agent's environment and out of any file the agent can read, or the agent can widen its own reach through the API, where no ask rule sees it.</p></div>
+</section>
+
+<section>
+<h2>What the diff does not do</h2>
+<ul>
+<li>It stops nothing. It reports once a day, so an app can be installed and used between runs. The deny and ask rules are the in-the-moment part, and only for that client.</li>
+<li>It sees labels, not behaviour. A circle change says a friend moved to close, not what your agent then shared. For that, read Pilot Link's journal and the activity log, which records every tool call with arguments and result, keeps each field to 2,000 characters and keeps entries 30 days.</li>
+<li>The service count moves whenever the agent first queries a new specialist. Read the people list.</li>
+<li>It cannot tell a deliberate change from a mistake. Someone has to read it, which is how OpenAI found EIM1's.</li>
+</ul>
+</section>
+
+<div class="cta"><h3>Give your agent a node, then watch what it can reach</h3><p>Pilot Cloud is free. Add https://cloud.pilotprotocol.network/mcp to Claude Code, Cursor, Codex or Claude Desktop, sign in once, and your agent gets an always-on node with its own address. Every tool used above is in the <a href="https://pilotprotocol.network/docs/mcp">MCP reference</a>.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>
+`;
+---
+<BlogLayout
+  title="AI Agent Privilege Escalation by Request: A Daily Reach Diff for a Pilot Cloud Node, After OpenAI's Monitor Waved Through EIM1's Override"
+  description="OpenAI's monitor saw EIM1's override as AI agent privilege escalation and skipped review because a user asked. A daily reach diff for a Pilot Cloud node."
+  date="December 21, 2026"
+  tags={["pilot-cloud", "ai-agent-security", "mcp", "privilege-escalation", "claude-code"]}
+  canonicalPath="/blog/ai-agent-privilege-escalation-by-request-a-daily-reach-diff-for-a-pilot-cloud-no"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/ai-agent-privilege-escalation-by-request-a-daily-reach-diff-for-a-pilot-cloud-no.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
