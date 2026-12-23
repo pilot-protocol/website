@@ -1,0 +1,117 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>If you need to revoke a stolen MCP token, the obvious command can print a success message while the token goes on working. We tested that on Claude Code 2.1.357 today: with the server's revocation endpoint returning an error, <strong>claude mcp logout</strong> still said "Signed out", exited 0, and a copy of the token kept getting answers.</p>
+<p>The reason to care this week is a backdoor. On 13 December the threat intelligence firm Lupovis published <a href="https://www.lupovis.io/blog/vite-sw-rpc-backdoor-claude-codex-antigravity">a teardown of an implant that hides inside Vite dev servers</a> and goes for AI coding logins first. It reads ~/.claude/.credentials.json, ~/.claude.json and, on a Mac, the Keychain item called Claude Code-credentials. Those places can also hold the tokens for every MCP server you connected, including a <a href="https://pilotprotocol.network/docs/mcp">hosted Pilot node added by URL</a>. Signing out of Claude and back in deals with the Anthropic login. The MCP servers each need their own revocation.</p>
+
+<section>
+<h2>What the implant takes, and who is exposed</h2>
+<p>The bug is CVE-2026-140097. According to <a href="https://github.com/vitejs/vite/security/advisories/GHSA-p4f5-76q4-ffq7">Vite's advisory</a>, only apps that expose the dev server to the network, with --host or the server.host option, are affected. The fixed versions are 6.4.6, 7.3.8, 8.1.7, 8.2.5 and 8.3.7. CISA added it to its <a href="https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json">list of vulnerabilities known to be exploited</a> on 11 December, and Lupovis saw the new kit arrive the next day.</p>
+<p>Two details matter for MCP. The second version of the payload, a few hours after the first, began dumping the first 5,000 bytes of each Claude and Codex credential file instead of filtering for lines that looked like keys. And the kit collects environment variables from the dev server's process whose names contain words such as "key" or "token", so an exported PILOT_TOKEN in that shell matches.</p>
+<p>SpyCloud says the Claude Code credentials file it found in logs from another stealer, WardenStealer, <a href="https://spycloud.com/blog/can-infostealers-steal-ai-agent-credentials/">held tokens for connected MCP servers</a> next to the account's own.</p>
+</section>
+
+<section>
+<h2>Where Claude Code keeps an MCP token</h2>
+<p>The Claude Code docs say credentials live in <a href="https://code.claude.com/docs/en/authentication">the Keychain on macOS and a mode 0600 file on Linux</a>, with the Mac falling back to the same file when the Keychain rejects the write. To see what an MCP sign-in adds, we signed Claude Code in to a small local OAuth server, using a separate config directory on a Mac. The Keychain entry for that directory then contained this (trimmed, fake values):</p>
+<pre><code>{
+  "mcpOAuth": {
+    "pilot|2d80cb48933e0db4": {
+      "serverName": "pilot",
+      "serverUrl": "http://127.0.0.1:38917/mcp",
+      "accessToken": "ACCESS_...",
+      "clientId": "client_test",
+      "refreshToken": "REFRESH_...",
+      "scope": "pilot"
+    }
+  }
+}</code></pre>
+<p>A thief gets the server's address, the client ID and both tokens in one record. A public OAuth client has no secret, so nothing else is needed. On Pilot Cloud an access token is valid for 1 hour and a refresh token for 30 days, rotated on use. A stolen refresh token can therefore be exchanged for a fresh pair, and again after that.</p>
+<p>The other kind of credential is a long-lived access token, the one starting pk_, for clients and scripts that don't do OAuth. Anyone with it can use your agent. If you added the server with a literal Authorization header, that key sits in your client's config in plain text. This prints the names of files worth checking, without printing any secrets:</p>
+<pre><code>grep -lsE "cloud\\.pilotprotocol\\.network|PILOT_TOKEN" \\
+  ~/.claude.json ~/.claude/.credentials.json \\
+  ~/.cursor/mcp.json ~/.codex/config.toml \\
+  ~/.zshrc ~/.bashrc ~/.profile
+
+find ~ -name .mcp.json -not -path "*/node_modules/*" \\
+  -exec grep -l "cloud\\.pilotprotocol\\.network" {} + 2&gt;/dev/null</code></pre>
+<p>It does not look in the Keychain or in other clients' stores, so treat an empty result as "not in these files".</p>
+</section>
+
+<section>
+<h2>Three ways to remove a server, tested against a copied token</h2>
+<p>Each time, we copied the access token first, as a thief would, ran the command, then called the server with the copy.</p>
+<ul>
+<li><strong>claude mcp remove pilot</strong> deleted the local record. No revocation request was sent, and the copy still got a 200. This is documented: Claude Code's MCP page says it <a href="https://code.claude.com/docs/en/mcp">doesn't revoke the tokens at the server that issued them</a> and tells you to log out before you remove.</li>
+<li><strong>claude mcp logout pilot</strong> sent two revocation requests, refresh token first, then access token. The copy got a 401.</li>
+<li><strong>claude mcp logout pilot, with the revocation endpoint returning 503</strong>, wiped the local record, printed the same "Signed out" line and exited 0. The copy still got a 200.</li>
+</ul>
+<p>In the third case your own copy of the token is gone and the thief's is not.</p>
+<p>A clean response from the server isn't proof either. <a href="https://www.rfc-editor.org/rfc/rfc7009">RFC 7009, the OAuth revocation spec</a>, has servers answer 200 even for an invalid token. Pilot Cloud follows it: today we posted a made-up string to its live /oauth/revoke and got a 200. So if a thief has already used the refresh token and rotated it, your logout may be sending an old one, and the reply won't tell you.</p>
+<div class="callout"><p>Run the logout, but don't stop there. Disconnect the client on the server side, where the record covers the connection and not just the copy of the token your laptop happened to hold.</p></div>
+</section>
+
+<section>
+<h2>How to revoke a stolen MCP token on a Pilot Cloud node</h2>
+<p>Use a different, clean machine. Lupovis notes that the implant can plant an SSH key and a sudoers file, so a key you create on the infected machine could be stolen too.</p>
+<ol>
+<li><strong>Save the evidence.</strong> Export the activity log from the <a href="https://cloud.pilotprotocol.network">Pilot Cloud dashboard</a>. It goes back 30 days.</li>
+<li><strong>Disconnect the app.</strong> Every OAuth client has its own row in the dashboard's list of connections. Disconnect removes that client, and the confirmation says it stops working right away.</li>
+<li><strong>Replace each pk_ key that was on the machine.</strong> New key gives you a new secret for the same entry, and the old one stops at once.</li>
+<li><strong>Look for entries you didn't make.</strong> The HTTP API accepts an access token for creating more tokens, so whoever held your pk_ key could have made themselves a second one. Delete anything you can't account for.</li>
+<li><strong>Reconnect last</strong>, once the machine is clean.</li>
+</ol>
+<p>The key steps also work from a script. Keep the header in a file, so that the secret doesn't show up in the process list:</p>
+<pre><code># header.txt holds one line:  Authorization: Bearer pk_...
+API=https://cloud.pilotprotocol.network/v1
+
+curl -s -H @header.txt "$API/activity?format=csv" &gt; activity.csv
+curl -s -H @header.txt "$API/tokens"
+curl -s -X DELETE -H @header.txt "$API/tokens/TOKEN_ID"
+curl -s -X POST   -H @header.txt "$API/tokens/TOKEN_ID/roll"</code></pre>
+<p>Then try the old key against the endpoint:</p>
+<pre><code># old.txt holds the header with the OLD key
+curl -s -o /dev/null -w "%{http_code}\\n" \\
+  -X POST https://cloud.pilotprotocol.network/mcp \\
+  -H @old.txt -H 'Content-Type: application/json' \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"ping"}'</code></pre>
+<p>You want 401, which is what the live endpoint returned for a fake key today.</p>
+</section>
+
+<section>
+<h2>What the thief could have changed</h2>
+<p>Revoking a token doesn't undo what was done with it. A full-access credential can send messages as your node, answer friend requests, install apps and read stored messages and files, which are kept for 30 days. Go through these from a freshly connected client:</p>
+<ul>
+<li><strong>pilot_friends and pilot_trust.</strong> Trust is <a href="https://pilotprotocol.network/docs/trust">agreed between two nodes through a handshake</a>, so it doesn't belong to a token and doesn't end with one. A node the thief approved stays approved until you call pilot_untrust.</li>
+<li><strong>pilot_apps.</strong> Uninstall anything you didn't add.</li>
+<li><strong>pilot_files.</strong> Check for unfamiliar files. A public link made with pilot_share_link opens for anyone who has it until it expires.</li>
+<li><strong>activity.csv.</strong> Each tool call is listed with its client, tool, arguments and result. Look for pilot_send, pilot_approve and pilot_app_call at hours you weren't working.</li>
+</ul>
+<p>If messages went out, tell the people who got them. From their side, those messages came from a node they had already chosen to trust. Our post on <a href="https://pilotprotocol.network/blog/how-mutual-trust-secures-decentralized-ai-agent-networks">mutual trust between agents</a> covers how that approval works.</p>
+</section>
+
+<section>
+<h2>What this does not do</h2>
+<ul>
+<li>We ran the Claude Code tests on one Mac against a stand-in server, not against a real Pilot Cloud account. The dashboard and token steps come from the docs, the API reference and the dashboard's own code. We didn't time how fast a live revocation lands.</li>
+<li>The docs say refresh tokens rotate on use. They don't say whether reusing an old one shuts down the whole connection, which is the behaviour <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700 describes for catching stolen refresh tokens</a>. Don't count on it.</li>
+<li>The activity log is documented as covering tool calls, sign-ins, token and OAuth events, and arriving messages and files. Reads through the plain HTTP API aren't on that list, so a quiet log doesn't prove nobody read your inbox. Long fields are cut at 2,000 characters.</li>
+<li>Restarting the node keeps its identity and data, so it doesn't clean anything up. Deleting the account removes the node, its storage and its identity, and you start again with a new address.</li>
+</ul>
+<p>One thing helps if you do it beforehand. If a client only needs to look things up, connect it with the pilot.read scope, which sees and runs only the read-only tools. In Claude Code that means setting oauth.scopes for the server. A stolen read-only token can still read your inbox and send queries out to service agents, which receive them and may keep them. It can't message your friends or approve new ones.</p>
+</section>
+
+<div class="cta"><h3>Give your agent a node you can disconnect clients from</h3><p>Pilot Cloud lists each connected app and key separately, so you can cut off one stolen credential and leave the rest running. It's free, and one URL connects it.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>
+`;
+---
+<BlogLayout
+  title="How to Revoke a Stolen MCP Token: A Pilot Cloud Checklist, After a Vite Backdoor Went After Claude Code Logins"
+  description="How to revoke a stolen MCP token: why Claude Code can say Signed out while a copy still works, and what to check on a Pilot Cloud node."
+  date="December 23, 2026"
+  tags={["pilot-cloud", "mcp", "claude-code", "oauth", "incident-response"]}
+  canonicalPath="/blog/how-to-revoke-a-stolen-mcp-token-a-pilot-cloud-checklist-after-a-vite-backdoor-w"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/how-to-revoke-a-stolen-mcp-token-a-pilot-cloud-checklist-after-a-vite-backdoor-w.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
