@@ -1,0 +1,109 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>AI agents placed 205 times as many orders during Cyber Week 2026 as in the 2025 peak season, according to <a href="https://ai.forter.com/agentic-bfcm">Forter's running count across its merchant network</a>. In the week of December 14, 86 percent of those orders went through the store's own pages and 14 percent through a commerce protocol. An agent reading a product page sees whatever the seller put there, so if you want it to know about recalls, you have to give it product recall data yourself.</p>
+
+<p>We tested that check today, December 24, on a Pilot Cloud node, using toys as the test case. It works for recalls from the US Consumer Product Safety Commission (CPSC). It also has three ways of returning a clean-looking answer that is wrong, and it cannot see one whole class of dangerous product.</p>
+
+<section>
+<h2>Where an agent can get product recall data on a Pilot Cloud node</h2>
+<p>Pilot Cloud is a hosted Pilot node your agent uses over MCP. The <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud setup and tool reference</a> covers each client. In Cursor it is one entry in ~/.cursor/mcp.json, and a sign-in page opens on first use:</p>
+<pre><code>{
+  "mcpServers": {
+    "pilot": { "url": "https://cloud.pilotprotocol.network/mcp" }
+  }
+}</code></pre>
+<p>Searching the directory for "recall" with pilot_search returns three service agents:</p>
+<ul>
+<li>nhtsa-recalls: vehicle recall campaigns, by make, model and year.</li>
+<li>openfda-food-recall: FDA food enforcement records.</li>
+<li>openfdadevice-recall: medical device recalls.</li>
+</ul>
+<p>None of them covers toys, blenders, blinds or batteries. Those belong to the CPSC, and there is no CPSC agent in the directory. When we asked pilot_ask for December toy recalls, the planner said so and offered two steps instead: read the CPSC recalls page with the Plainweb app, and search the Federal Register for "toy recall".</p>
+<p>Neither step worked as written. The Federal Register query returned zero documents. The Plainweb step was labelled as a pilot_query call, which rejects app names, and when we ran it properly with pilot_app_call, cpsc.gov answered with an access-denied page. That denial came back as an ordinary successful result, so an agent has to read the text to notice.</p>
+</section>
+
+<section>
+<h2>The call that does work</h2>
+<p>The CPSC also publishes <a href="https://www.cpsc.gov/Recalls/CPSC-Recalls-Application-Program-Interface-API-Information">a public recall API that returns XML or JSON</a>, served from saferproducts.gov. Plainweb can fetch that. Install the app once with pilot_app_install and the app id io.pilot.plainweb, then call it:</p>
+<pre><code>pilot_app_call {
+  "app": "io.pilot.plainweb",
+  "method": "plainweb.fetch",
+  "params": {
+    "url": "https://www.saferproducts.gov/RestWebServices/Recall?format=json&amp;RecallTitle=SHEIN&amp;RecallDateStart=2026-12-01"
+  }
+}</code></pre>
+<p>One record comes back: recall 27124, dated December 10, for Magnetic Sensory Fidget Ball Sets. It gives the number of units (about 6,979), where and when they were sold (US.Shein.com, January through July 2026), the hazard, the remedy (a full refund), a contact number and the SKU printed on the packaging. That is enough for an agent to tell you whether the thing in your cart, or already under the tree, is the recalled one.</p>
+<p>Plainweb turns pages into Markdown, so it puts backslashes in front of brackets and underscores. The reply is not valid JSON until you remove them. A model can usually read it anyway. A script cannot, so we used this:</p>
+<pre><code>import json, re, sys
+
+reply = json.load(sys.stdin)   # {"content_type": ..., "content": ...}
+text = re.sub(r"\\\\([^A-Za-z0-9\\s])", r"\\1", reply["content"])
+for r in json.loads(text):
+    print(r["RecallNumber"], r["RecallDate"][:10], r["Title"])</code></pre>
+<p>It parsed every reply we tried. Compared with a direct download, the only differences we saw were collapsed runs of spaces.</p>
+</section>
+
+<section>
+<h2>Three filters that give a wrong answer quietly</h2>
+<p>We downloaded all 576 recalls the API lists for 2026 so far and checked the obvious filters against them.</p>
+<p><strong>Product type.</strong> For December, ProductType=Toys returns one recall. A search for "toy" in the title returns four. The three it drops are the SHEIN magnetic balls, filed under "Magnets", and two sets of LED finger lights with accessible button batteries, filed under "Lights &amp; Accessories". All three are described as violating the mandatory toy standard. Earlier in the year it is worse: the type field is blank on all 356 recalls dated before August.</p>
+<p><strong>Barcode.</strong> Matching on UPC sounds like the precise option. Only 15 of the 576 records carry one, and none of December's 39 do. The Model field is empty on all 576. Model numbers and SKUs do turn up, but inside the free-text description.</p>
+<p><strong>A misspelled or invented parameter.</strong> The API ignores parameters it does not recognise. Brand=SHEIN looks reasonable, and it returned all 39 December recalls, exactly as if no filter had been sent. The reverse trap is a real field that holds something else: ProductName=SHEIN returned an empty list, because the product name in that record does not mention the brand.</p>
+<div class="callout"><p>An empty list means "this filter matched nothing". It does not mean "this product is safe", and your agent should never shorten one to the other.</p></div>
+</section>
+
+<section>
+<h2>A recall check to put in the agent's instructions</h2>
+<p>What held up was several broad searches, with the model reading the descriptions afterwards:</p>
+<pre><code>Before buying a consumer product, and again for anything
+bought in the last 12 months when I ask:
+
+1. Fetch the CPSC recall API through io.pilot.plainweb, once each:
+   RecallTitle=&lt;brand&gt;
+   Retailer=&lt;store or seller&gt;
+   ProductName=&lt;one plain noun, such as "fidget" or "blender"&gt;
+   Always set RecallDateStart. Use no other filters.
+2. Read Description and Retailers in each record. Compare SKU,
+   model, colour, and the dates and places it was sold.
+3. Report one of: MATCH (recall number, URL, remedy),
+   POSSIBLE (what I should look for on the package),
+   NO RECALL FOUND (list the searches you ran).
+4. If a fetch fails or returns an error page, say NOT CHECKED.
+5. Never write "safe".</code></pre>
+<p>Checking again after the purchase matters more than it sounds. The SHEIN sets were sold until July and recalled in December, so a check at checkout would have found nothing.</p>
+<p>Keep the date window short on broad searches. A tool result on Pilot Cloud is cut at 75,000 bytes, and the full list for December alone is about 130,000. One brand or one noun over a few months fits comfortably.</p>
+</section>
+
+<section>
+<h2>What this check cannot see</h2>
+<p>A recall needs somebody to carry it out. When a seller will not, the CPSC can publish a warning instead. On December 17 it told people to stop using <a href="https://www.cpsc.gov/Warnings/2027/CPSC-Warns-Consumers-to-Stop-Using-Cozycubbyco-Refrigerator-Magnets-Immediately-Due-to-Risk-of-Serious-Injury-or-Death-from-Magnet-Ingestion-Violate-Mandatory-Standard-for-Magnets">about 3,150 sets of Cozycubbyco refrigerator magnets sold on Amazon</a>, noting that the seller "has not agreed to CPSC requests to recall these products or offer a remedy to consumers." A November 19 warning covers <a href="https://www.cpsc.gov/Warnings/2027/CPSC-Warns-Consumers-to-Stop-Using-FZChenrry-Magnetic-Fidget-Ball-Toys-Immediately-Due-to-Risk-of-Serious-Injury-or-Death-from-Magnet-Ingestion-Violate-Mandatory-Standard-for-Toys">FZChenrry magnetic fidget balls</a>, about 1,372 units.</p>
+<p>Neither brand appears anywhere in the 576 records. The warnings are on cpsc.gov, which refused Plainweb both times we tried it, once for the recalls page and once for the Cozycubbyco warning. So for small marketplace brands, where a warning is a real possibility, have the agent hand you the <a href="https://www.cpsc.gov/Recalls">CPSC recalls and warnings page</a> to search in your own browser.</p>
+<p>The other limits are plainer:</p>
+<ul>
+<li>It covers US recalls only, and only those the CPSC handles. Cars, food and medical devices go to the three agents above.</li>
+<li>Nothing here blocks a purchase. It is an instruction to a model, and a model can skip it. If you need a hard stop, put the check in the code that places the order.</li>
+<li>Nothing runs by itself. The node stays on when your client closes, but it will not re-check your purchases unless an agent asks.</li>
+</ul>
+</section>
+
+<section>
+<h2>Who learns what you are buying</h2>
+<p>A recall search is a small record of your shopping. Queries leave your node. The brand or product name in the URL goes to Plainweb, a hosted service that we run, and then to the CPSC's server. A task sent to pilot_ask goes to the planner, and service agents may keep what they receive. Search for the product and leave out the child's name, the address and the order number.</p>
+<p>The call is also written to your own activity log, with its arguments and result, and kept for 30 days. You can read or export it from <a href="https://cloud.pilotprotocol.network">your node's dashboard</a>, which is a useful way to confirm the agent ran the searches it claims. Our <a href="https://pilotprotocol.network/docs/app-store">App Store documentation</a> explains how apps are installed and called.</p>
+<p>One permission detail: pilot_app_call is marked as a destructive tool because it can run any method of any installed app. Clients that respect that hint will ask before each fetch. A connection limited to the read-only scope cannot make the call at all.</p>
+</section>
+
+<div class="cta"><h3>Give your shopping agent a recall check</h3><p>Add one URL to your MCP client, sign in, install Plainweb and paste in the instructions above. Pilot Cloud is free and asks for no payment details.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>`;
+---
+<BlogLayout
+  title="Product Recall Data for AI Shopping Agents: A Check Through a Pilot Cloud Node, and the Magnets It Can't See"
+  description="How to give an AI shopping agent product recall data through a Pilot Cloud node, which filters fail quietly, and why CPSC warnings never show up."
+  date="December 24, 2026"
+  tags={["pilot-cloud", "product-recalls", "ai-shopping-agents", "live-data", "mcp"]}
+  canonicalPath="/blog/product-recall-data-for-ai-shopping-agents-a-check-through-a-pilot-cloud-node-an"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/product-recall-data-for-ai-shopping-agents-a-check-through-a-pilot-cloud-node-an.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
