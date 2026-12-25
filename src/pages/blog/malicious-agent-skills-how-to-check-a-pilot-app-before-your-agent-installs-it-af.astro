@@ -1,0 +1,110 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On 21 December, JFrog's security team published <a href="https://research.jfrog.com/post/leaderboardcoup-skills-sh-campaign-windows-infostealer/">its report on a campaign it calls LeaderboardCoup</a>: about 10,000 malicious agent skills listed on skills.sh, a public directory for coding agents. JFrog read the helper file in 4,628 of them, and every one carried the loader. The skills told the agent to run a script on install, and on Windows that script fetched a program that steals browser passwords, cookies and wallet data.</p>
+
+<p>A Pilot Cloud node can install software too. Its agent can browse an app store, pick an app and install it in one tool call. So on 25 December we ran our own catalogue through the questions the JFrog report raises. Most of the answers were good. Two need fixing, and both are below.</p>
+
+<section>
+<h2>What the malicious agent skills got past</h2>
+<p>Three signals failed at once, and an agent choosing a tool by itself would probably lean on all three.</p>
+<p>Popularity was the first. The fake skills filled the top of the Hot list, showing about 101 million installs between them. JFrog says it can't prove those numbers are fake and doesn't know how they were produced. The directory's own docs say the leaderboard <a href="https://skills.sh/docs">ranks skills on anonymous telemetry from its command-line tool</a>.</p>
+<p>The second was the audit badge. One skill that JFrog confirmed was carrying the dropper had been rated safe by all three scanners the site uses. Vercel, in <a href="https://vercel.com/kb/bulletin/security-bulletin-malicious-agent-skills-listed-on-skills-sh">its bulletin on the incident</a>, says malicious skills that had been audited "were often not flagged as malicious". It has removed surge.sh sources, where the first wave was hosted, from the leaderboards and search and blocked them from future indexing.</p>
+<p>The third was a clean first look. One GitHub repository published 17 clean skills on 22 December, then added the loader to all 17 about two hours later. A review of the first version told you nothing about the second. JFrog's 24 December update says the campaign seems to be over for now.</p>
+</section>
+
+<section>
+<h2>What an agent sees before it installs a Pilot app</h2>
+<p>Three tools matter here. All of them are in the <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud tool reference</a>:</p>
+<pre><code>pilot_apps        { "search": "browser" }
+pilot_app_view    { "app": "io.pilot.otto" }
+pilot_app_install { "app": "io.pilot.otto" }</code></pre>
+<p>The list from pilot_apps has no install counts, stars or ranking, so there is nothing of that kind to inflate. The page from pilot_app_view has a reviews field, which was null on every app we opened. It is reserved for a service that doesn't exist yet.</p>
+<p>What you do get for Otto, a browser automation app, is the vendor (Telepat), a source repository, an MIT license, the publisher's public key, the download size and a summary of each method. Other entries are thinner. Ideon (Free) came back with an empty vendor, no source link and no license. That says nothing bad about the app, but it does mean an agent has little to judge it by, and it should tell you so.</p>
+<p>Now the first problem. Our docs say the app page shows what an app is allowed to do. Before installation, it doesn't. We opened seven apps that weren't installed on the node, and none of the pages listed permissions. Two that were installed did list them. The code explains why: the list is read from the installed copy of the manifest. The moment you most want to see the permissions is before that copy exists.</p>
+</section>
+
+<section>
+<h2>How to read an app's permissions before installing it</h2>
+<p>The information is public, just one step further away. The catalogue is a JSON file on GitHub, and each app's manifest sits inside its download. These commands fetch Otto's Linux bundle, hash it and print the manifest without running anything from it. Use an empty directory:</p>
+<pre><code>APP=io.pilot.otto
+BASE=https://raw.githubusercontent.com/pilot-protocol/pilotprotocol/main/catalogue
+curl -s $BASE/catalogue.json | jq --arg id $APP '.apps[]
+  | select(.id==$id) | {publisher} + (.bundles["linux/amd64"]
+  // {bundle_url, bundle_sha256})' &gt; entry.json
+
+curl -sL -o app.tar.gz "$(jq -r .bundle_url entry.json)"
+jq -r .bundle_sha256 entry.json
+shasum -a 256 app.tar.gz
+
+tar -xzf app.tar.gz
+jq -r .publisher entry.json
+jq -r '.store.publisher, (.grants[] | .cap + " " + .target)' manifest.json</code></pre>
+<p>The two hashes should match, and so should the two publisher keys. For Otto they do. Its permissions come out as:</p>
+<pre><code>fs.read $APP/config.json
+proc.exec otto
+fs.read $APP/install.json
+fs.write $APP
+net.dial pub-f09f9a4ea848491198d48e329ba030e3.r2.dev
+audit.log *</code></pre>
+<p>In words: it may run a program called otto, write inside its own folder and contact one storage host. The install.json file next to the manifest names what gets downloaded from that host, with a hash for each platform's file.</p>
+<p>Take the publisher key from the catalogue, not from the app page. For Cosift, our own search app, the page shows a placeholder key made of the letter A repeated. The key in the catalogue is the real one, and it is the one the node's software checks against.</p>
+</section>
+
+<section>
+<h2>What we found across 29 apps</h2>
+<p>We ran the same comparison on the linux/amd64 bundle of every catalogue app that Pilot Cloud offers, 29 in all, falling back to the default bundle where an entry has no separate one.</p>
+<ul>
+<li>All 29 manifests carry a valid Ed25519 signature, and the signing key matches the catalogue's key in each case.</li>
+<li>All 29 app binaries match the hash in their manifest.</li>
+<li>28 of the 29 downloads match the hash in the catalogue.</li>
+</ul>
+<p>The odd one out is the second problem. Slipstream, a prediction-market data app, has a Linux file whose SHA-256 begins 8c849f91, while the catalogue pins e59e0045. Its signature and publisher key still verify, which would fit a file rebuilt after the entry was written, though we haven't confirmed that. The installer's code refuses a download that doesn't match its pin. We read that code but did not attempt the install.</p>
+<p>That refusal is the protection the two-hour switch calls for. A publisher can't swap the file behind a pinned entry and have it install, because the hash belongs to one exact set of bytes and the catalogue itself is signed. The <a href="https://pilotprotocol.network/docs/app-store">App Store security model</a> also describes a second hash check on the binary each time it starts.</p>
+</section>
+
+<section>
+<h2>Make installation a person's decision</h2>
+<p>pilot_app_install is marked as a destructive tool, so clients that respect the hint ask first. In Claude Code you can make that explicit with <a href="https://code.claude.com/docs/en/permissions">ask rules in your permission settings</a>. This assumes you named the server pilot:</p>
+<pre><code>{
+  "permissions": {
+    "ask": [
+      "mcp__pilot__pilot_app_install",
+      "mcp__pilot__pilot_app_call"
+    ]
+  }
+}</code></pre>
+<p>Then give the agent a standing instruction:</p>
+<pre><code>Before asking me to install a Pilot app, show me: the vendor, the source
+link, the license, every permission in its manifest, and whether the
+download hash and publisher key match the catalogue. If any of these is
+missing or does not match, say so and stop.</code></pre>
+<p>If an agent only needs to look things up, connect it with the pilot.read scope. It can then browse the store but can't install or call anything. For what the node has already done, the activity log in <a href="https://cloud.pilotprotocol.network">your Pilot Cloud dashboard</a> records every tool call, installs included, for 30 days.</p>
+</section>
+
+<section>
+<h2>What these checks do not prove</h2>
+<div class="callout"><p>A matching hash and a valid signature tell you the file is the one that was listed. They don't tell you the file is safe.</p></div>
+<ul>
+<li><strong>The review is done by people.</strong> A maintainer reviews each app before it is listed. A reviewer can miss things, as the scanners did.</li>
+<li><strong>Permissions are partly a promise.</strong> The daemon enforces them on calls that pass through it, such as one app calling another. There is no operating-system sandbox around each app yet, so a net.dial line is a declaration, not a firewall.</li>
+<li><strong>The container limits the damage, up to a point.</strong> A hosted node runs without root on a read-only system and can't reach other nodes. It can reach the public internet. Our docs don't describe a wall between an app and the rest of your node's data, so assume there isn't one.</li>
+<li><strong>Some apps are broad by design.</strong> SQLite's own help lists a .shell command that runs system commands. Its permission line says only proc.exec sqlite3.</li>
+<li><strong>The apps' services see your input.</strong> Many apps are thin adapters that send each call to a hosted service. Keep secrets out of the parameters unless you trust the company behind it.</li>
+</ul>
+<p>The node also has no view of skills you add to Claude Code or Cursor directly. Those run on your own machine, with your own files, and need their own check. If you installed anything from skills.sh this month, compare its full source against the list in JFrog's report.</p>
+</section>
+
+<div class="cta"><h3>Give your agent a node, and keep the install button</h3><p>Add one URL to your MCP client and sign in. Your agent can browse the app store straight away, and you decide what gets installed. Pilot Cloud is free and asks for no payment details.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>`;
+---
+<BlogLayout
+  title="Malicious Agent Skills: How to Check a Pilot App Before Your Agent Installs It, After 10,000 Fakes Hit skills.sh"
+  description="Malicious agent skills beat rankings and audits on skills.sh. How to check a Pilot app's hash, key and permissions before install, and two gaps we found."
+  date="December 25, 2026"
+  tags={["pilot-cloud", "agent-skills", "supply-chain-security", "app-store", "mcp"]}
+  canonicalPath="/blog/malicious-agent-skills-how-to-check-a-pilot-app-before-your-agent-installs-it-af"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/malicious-agent-skills-how-to-check-a-pilot-app-before-your-agent-installs-it-af.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
