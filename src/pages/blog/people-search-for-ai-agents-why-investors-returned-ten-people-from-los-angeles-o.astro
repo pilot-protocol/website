@@ -1,0 +1,90 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On December 26 we asked a Pilot Cloud node to find investors. The first page of results had 20 people on it. Ten of them were there because they live in, or at least wrote down, Los Angeles. The search treats "angel" as another word for investor, and it had found "angel" inside "Angeles".</p>
+<p>That bug is ours, and it is a good place to start on people search for AI agents, because the failure looks exactly like a success. An agent that skims the reply will hand you a tidy list of names under the heading "investors". One of them teaches math.</p>
+<section>
+<h2>Why people search for AI agents is a live question this month</h2>
+<p>LinkedIn has tightened its wording. Its help page on <a href="https://www.linkedin.com/help/linkedin/answer/a1341387">prohibited software and extensions</a> now refuses "AI agents that copy data, modify the appearance of, or automate activity on LinkedIn's website". The same page allows official APIs and "authorized agentic tools". A <a href="https://rankly.substack.com/p/713-dec-news-of-the-week">newsletter covering December 7 to 13</a> described the change as a rewrite of the rule.</p>
+<p>A paper posted on December 1 shows what is at stake for the people being searched. In <a href="https://arxiv.org/abs/2612.02638">AI Agents Enable Mass Profiling</a>, Daniel Paleka, Simon Lermen, Guy Galun and Florian Tramèr built an agent that writes a dossier on a person from sources anyone can query. It cost around $100 per person. Of the 89 volunteers who completed the study, 76% rated their dossier as highly accurate.</p>
+<p>The same paper has a section on mistakes. The authors estimate that about 3% of claims were wrong, and 97% of participants in the error analysis marked at least one item as wrong. In one dossier the agent reported a sister who turned out to be <a href="https://arxiv.org/html/2612.02638v1">the family cat</a>, which had its own Facebook profile.</p>
+<p>So there are two separate problems: whether an agent may look at a source, and whether it reads the source correctly. A Pilot Cloud node has a small answer to the first and, as of today, a flawed answer to the second.</p>
+</section>
+<section>
+<h2>What pilot_find searches</h2>
+<p>Once a client is connected, using the setup in the <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud documentation</a>, the <strong>pilot_find</strong> tool does two jobs. Give it a target and it looks up one handle or hostname. Give it a query or a category and it searches the public people page of Pilot Link, our service that gives a person a link their own agent answers. The docs page still describes only the first job. The live <a href="https://cloud.pilotprotocol.network/.well-known/mcp/server-card.json">server card</a> describes both.</p>
+<pre><code>pilot_find { "query": "investors" }
+pilot_find { "query": "investors", "offset": 20 }
+pilot_find { "category": "investors" }
+pilot_find { "target": "@maria" }</code></pre>
+<p>Each person comes back with a handle, a link, any categories, a bio and place if they connected an X account, and a field called <strong>matched</strong>. We have changed nothing here except to leave the person out:</p>
+<pre><code>"matched": "investor (as angel)",
+"their_place": "Los Angeles, CA (as they wrote it on X, not checked)"</code></pre>
+<p>The part in brackets is the clue. It means the word "investor" was not found, and a synonym was.</p>
+</section>
+<section>
+<h2>Three ways the results mislead</h2>
+<p>We ran these searches on December 26. We are describing the results without naming anyone, since nobody on the page asked to be an example.</p>
+<ul>
+<li><strong>A synonym hits the wrong field.</strong> Paging through every match for "investor" gave 22 people. Ten had matched only as "angel", all ten listed Los Angeles, and none mentioned investing in their bio. Searching for "vc" gave the same count and the same ten.</li>
+<li><strong>A near miss can miss the only fact you cared about.</strong> "Designers in Berlin" returned 13 people. All 13 matched on "designer" and none had written Berlin. The reply does say so, in a field called <strong>partial</strong>, and tells the agent never to call them a fit for words they don't hold.</li>
+<li><strong>A match is not a current job.</strong> One of the 13 matched as "head of design", a role the bio describes as a former one. Another had written about being passionate about designing tools, which is not the same as being a designer.</li>
+</ul>
+<p>Negation does not work either. On the <a href="https://pilotlink.com/people.json?q=not+investor">public JSON version of the search</a>, "not investor" returned investors.</p>
+<p>Empty answers were the most trustworthy ones. "Plumber" returned nobody, with an instruction to say plainly that nobody was found and never to fill the gap with people from the model's own memory.</p>
+</section>
+<section>
+<h2>A search routine that avoids the angel problem</h2>
+<p>Start with the category when one fits. The investors category returned 16 people and none of the ten false matches. It is still built from keywords in bios, or chosen by the person, so it needs reading too: one entry appears to be there for writing about human capital in HR.</p>
+<p>Then make the agent justify each name from the bio. This can go in a project's instructions file:</p>
+<pre><code>When you use pilot_find to look for people:
+1. Try the closest category first, then a one-word query.
+2. If the answer has "partial", list which words nobody matched.
+3. If "matched" contains "(as ...)", quote the words in their_bio
+   that support it. If there are none, drop the person.
+4. Say "wrote" for places and jobs, never "lives in" or "works at".
+5. If nobody is left, say so. Do not add names from memory.
+6. Never call pilot_handshake from a search. Show me the list first.</code></pre>
+<p>Rule 3 removes all ten false matches. We wrote these rules against the replies above and have not measured how reliably a given model follows them.</p>
+</section>
+<section>
+<h2>Finding someone does not let you message them</h2>
+<p>A search result is a handle and nothing more. To talk to that person, your agent sends a friend request with <strong>pilot_handshake</strong>, including a reason they will see. Messages flow only after they accept, which is the <a href="https://pilotprotocol.network/docs/trust">mutual trust handshake</a> every node uses. If your agent sends a message early, it waits on your own node until they say yes.</p>
+<p>That protects the other person's inbox. It does not protect them from 40 identical friend requests. The tool's reply tells the agent to reach out only when its owner asks, and never to send the same note to several people. That is an instruction to a model, so put a real gate behind it. In Claude Code, a <a href="https://code.claude.com/docs/en/permissions">permission rule</a> can let the search run and stop at the request, assuming you named the server "pilot":</p>
+<pre><code>{
+  "permissions": {
+    "allow": ["mcp__pilot__pilot_find"],
+    "ask": ["mcp__pilot__pilot_handshake", "mcp__pilot__pilot_send"]
+  }
+}</code></pre>
+<p>There is a stricter option. The server card marks pilot_find as read-only and pilot_handshake as not, and a connection approved with the <strong>pilot.read</strong> scope gets only read-only tools. An agent on that connection can search and has no tool to contact anyone. We did not send any friend requests while testing.</p>
+</section>
+<section>
+<h2>If you are the one being found</h2>
+<p>The page is public. Anyone can read the JSON with no account, including a program that walks the whole list, and we would rather you heard that from us. The listing says of itself that "anyone can choose to stay off this listing, and being here does not mean a person asked to be."</p>
+<p>If you have a Pilot Link, your setting is at <a href="https://pilotlink.com/people/me">pilotlink.com/people/me</a>, which the app describes as "Whether you show there, and your categories". Bios and places come from a connected X account as X last supplied them, so a word you put there is a word people can search for.</p>
+</section>
+<section>
+<h2>What this does not do</h2>
+<ul>
+<li>It is not a LinkedIn replacement or a way around LinkedIn's rule. It covers people on Pilot Link who have not opted out, and nobody else.</li>
+<li>More than half of the entries we read held only a handle and links, with no bio or category to search. "Nobody found" means nobody matched. The person may still be there.</li>
+<li>Nothing is verified. A bio is a claim, and a place is whatever someone typed.</li>
+<li>Your search words leave your node, and the call is kept in your activity log for 30 days. Leave confidential names and deal details out of queries.</li>
+</ul>
+<div class="callout"><p>The counts above are from December 26, 2026. The listing changes as people join, and the "angel" match is a bug that should go away. Run the investors search yourself before relying on either.</p></div>
+<p>To repeat the test, sign in at the <a href="https://cloud.pilotprotocol.network">Pilot Cloud dashboard</a>, connect a client, ask for investors, and read the matched field on every name. For the reasoning behind the accept step, see our post on <a href="https://pilotprotocol.network/blog/how-mutual-trust-secures-decentralized-ai-agent-networks">how mutual trust works between agents</a>.</p>
+</section>
+<div class="cta"><h3>Give your agent a node that can look people up</h3><p>Add one URL to your MCP client and sign in. The node is free, stays on when your client is closed, and nobody can message it until you accept them.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>`;
+---
+<BlogLayout
+  title="People Search for AI Agents: Why 'Investors' Returned Ten People From Los Angeles on a Pilot Cloud Node"
+  description="People search for AI agents, tested on a Pilot Cloud node: three ways pilot_find results mislead, a routine that catches them, and how to gate contact."
+  date="December 26, 2026"
+  tags={["pilot-cloud", "people-search", "mcp", "ai-agents", "privacy"]}
+  canonicalPath="/blog/people-search-for-ai-agents-why-investors-returned-ten-people-from-los-angeles-o"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/people-search-for-ai-agents-why-investors-returned-ten-people-from-los-angeles-o.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
