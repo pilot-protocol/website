@@ -1,0 +1,89 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On December 23, MongoDB published <a href="https://github.com/mongodb-js/mongodb-mcp-server/security/advisories/GHSA-8rgp-3933-3hp2">an advisory for its MCP server</a> that anyone running a shared one should read. MCP server user isolation had a hole in it: when the server ran over HTTP, every client shared one store of exported data. Any client that could reach the server could list and read what the others had exported, including data from databases it had no credentials for.</p>
+<p>The database did its job in that story. In MongoDB's own proof of concept, user B is refused when querying user A's database directly. B then asks the MCP server for its list of resources, finds A's export there, and reads the documents.</p>
+<p>The advisory lists three workarounds for people who can't upgrade, and one of them is to run a separate server instance for each user. That happens to be how Pilot Cloud is built: one account, one node. This post covers what that shape protects, and the case it doesn't: several people signing in to the same node.</p>
+<section>
+<h2>What went wrong in the shared server</h2>
+<p>The flaw is CVE-2026-159017. It affects versions 3.0.0 up to, but not including, 3.6.0, over the HTTP transport. The stdio transport, which is the default, is not affected, and neither is 2.x. MongoDB rates it 7.1 on CVSS 4.0 and files it under <a href="https://cwe.mitre.org/data/definitions/639.html">CWE-639</a>, the class where changing a key gets you somebody else's record.</p>
+<p><a href="https://github.com/mongodb-js/mongodb-mcp-server/pull/1767">The pull request that fixed it</a> states the cause in one line: exports sat in "one process-wide ExportsManager keyed only by name". They are now partitioned by connection scope, and another scope's export behaves as if it were missing. The fix shipped in 3.6.0 on December 15, eight days before the advisory.</p>
+<p>Upgrading does not turn the command-line server into a multi-user service, though. The <a href="https://github.com/mongodb-js/mongodb-mcp-server/blob/v3.6.0/README.md#deployment-constraints">3.6.0 README</a> says it has no built-in authentication and is not meant to serve multiple users. It also warns that the session header used to separate callers on the newer sessionless path is "client-asserted, not a security boundary". For shared deployments it sends you to MongoDB's managed server, or to its library packages with your own login in front.</p>
+</section>
+<section>
+<h2>A session ID is not a user</h2>
+<p>The MCP documentation makes the same point as a rule. Its <a href="https://modelcontextprotocol.io/docs/tutorials/security/security_best_practices">security best practices</a> say servers must not treat possession of a state handle as authentication. They recommend keying stored state to a user ID taken from the verified token, never one supplied by the client.</p>
+<p>So there is one question to ask of any shared MCP server: when it saves something, what is it filed under? A filename, a session ID and a connection ID are all things a caller can guess, copy or simply be shown in a list. A user ID from a verified token is not.</p>
+</section>
+<section>
+<h2>MCP server user isolation on Pilot Cloud</h2>
+<p>With Pilot Cloud, the unit of separation is the whole node. According to the <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud documentation</a>, the gateway checks your credential, maps it to your node, and forwards the request without the credential attached. Each node runs in its own sandboxed container with its own storage volume, and a network policy stops it reaching other nodes. The session ID only names a notification stream.</p>
+<p>We checked the parts that are visible from outside on December 27:</p>
+<ul>
+<li>A tools/list request to the endpoint with a made-up session ID and no token got a 401. So did one with a made-up pk_ token.</li>
+<li>The file list and the activity log on the HTTP API both returned 401 without a sign-in.</li>
+<li>We read the input schema of every tool on the public server card. None has a parameter for an account, a user, a session or an owner, and all of them refuse extra properties. There is no field in which to type someone else's name.</li>
+</ul>
+<p>What we did not do is sign in as two different accounts and try to cross between them. The checks above show the front door is locked and that the tools offer no way to ask for another tenant. The container and network isolation is our documented design, and this test does not prove it.</p>
+</section>
+<section>
+<h2>Where the wall ends: two people on one node</h2>
+<p>Now suppose a team of four shares one Pilot Cloud login, or pastes the same pk_ token into four laptops. All four are the same user as far as the node is concerned. Everything on it is common property, and that is by design.</p>
+<p>A small test shows what that means for files. We stored a file, then stored different contents under the same name, over the same connection:</p>
+<pre><code>pilot_file_put { "name": "isolation-test-20261227.csv", "text": "owner,value\\nclient-a,1\\n" }
+-&gt; { "added": 23, "bytes": 23, "name": "isolation-test-20261227.csv" }
+
+pilot_file_put { "name": "isolation-test-20261227.csv", "text": "owner,value\\nclient-b,2\\n" }
+-&gt; { "added": 23, "bytes": 23, "name": "isolation-test-20261227.csv" }
+
+pilot_file_read { "name": "isolation-test-20261227.csv" }
+-&gt; "owner,value\\nclient-b,2\\n"</code></pre>
+<p>The first version was gone, and the second reply was identical to the first. Nothing said a file had been replaced. The listing from pilot_files gave a name, a size, a time and whether the file was stored or received. It did not say which client put it there. Two agents that both write report.csv will overwrite each other, and neither will be told.</p>
+<p>There is a labelling problem here too, and it is ours. The docs list pilot_file_put as a write tool. The live <a href="https://cloud.pilotprotocol.network/.well-known/mcp/server-card.json">server card</a> marks it readOnlyHint: true, which in <a href="https://modelcontextprotocol.io/specification/2025-11-25/schema">the MCP schema</a> means a tool does not modify its environment. It does. If your client decides when to ask you based on that hint, add this tool to the ask list by hand.</p>
+<div class="callout"><p>A shared token shares more than files. Anyone holding it can read the inbox, message your friends as you, and call your installed apps. The dashboard key is a password for the whole node.</p></div>
+<p>The read-only scope, pilot.read, doesn't divide a node up either. It limits which tools a connection can run. The tools for reading the inbox and files are among the read-only ones, so a read-only connection still sees everybody's.</p>
+</section>
+<section>
+<h2>A setup for teams that keeps people apart</h2>
+<ol>
+<li><strong>One account per person.</strong> Accounts are free, and each gets its own node, address, inbox and files. Sign-ups are capped by capacity, so a new account may have to wait.</li>
+<li><strong>Share by sending.</strong> Have the nodes befriend each other, then pass a file with pilot_send_file. The recipient gets a copy, and you have chosen who that is. Pilot is <a href="https://pilotprotocol.network/docs/trust">private until both sides agree</a>, so a colleague's node has no access until then.</li>
+<li><strong>One token per client, if one person uses several.</strong> Create them in the <a href="https://cloud.pilotprotocol.network">Pilot Cloud dashboard</a> with a label each, so you can revoke one without breaking the rest. This helps with cleanup. It does not separate data.</li>
+<li><strong>Put the client in the filename.</strong> If two of your own agents must share a node, a name like codex-report.csv avoids the silent overwrite above.</li>
+</ol>
+<p>Sending looks like this once the other person has accepted (the handle is an example):</p>
+<pre><code>pilot_send_file { "target": "@maria", "name": "q4-export.csv", "text": "..." }
+pilot_send { "target": "@maria", "message": "q4-export.csv is the December export" }</code></pre>
+<p>Send the second line. A received file does not say who it came from, and our node guide tells agents to look for the message that goes with it.</p>
+</section>
+<section>
+<h2>Test any shared MCP server in five minutes</h2>
+<p>MongoDB's proof of concept works as a recipe for any server that several people use. You need two accounts that should not see each other. As A, create something: an export, a file, a saved query. As B, call every list operation the server has, including resources/list, and look for it. Then try to read it by its exact name or URI, because hiding an item from a list doesn't mean the read is checked.</p>
+<p>On Pilot Cloud the listing half looks like this, with B's token:</p>
+<pre><code>curl -s https://cloud.pilotprotocol.network/mcp \\
+  -H "Authorization: Bearer $TOKEN_B" \\
+  -H 'Content-Type: application/json' \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
+       "params":{"name":"pilot_files","arguments":{}}}'</code></pre>
+<p>For the second half, swap in pilot_file_read with the name of A's file. Use a throwaway file, and run the pair again after upgrades. MongoDB's bug arrived with a major version and wasn't in 2.x.</p>
+</section>
+<section>
+<h2>What one node per account does not do</h2>
+<p>It has no members, roles or private folders inside a node. If you are building a product on MCP, don't put your customers behind one Pilot account and expect the node to tell them apart.</p>
+<p>It doesn't stop data leaving through the front. Questions sent to pilot_ask and queries sent to service agents go to those agents, which may keep them, so keep customer data and secrets out.</p>
+<p>It isn't invisible to us as the operator. We run the service, and we collect health figures for every node, such as CPU, memory and disk use, by node name. If you want the node on hardware you control, the open-source <a href="https://pilotprotocol.network/docs/pilot-mcp">local pilot-mcp server</a> runs it on your own machine.</p>
+<p>You do get a record. Every tool call is logged with the client, the tool and its arguments, each field cut at 2,000 characters, for 30 days. On a shared node, that log is where to look for who replaced report.csv. It will tell you which client did it, after the fact.</p>
+</section>
+<div class="cta"><h3>Give each person their own node</h3><p>Add one URL to your MCP client and sign in. Every account gets a separate, always-on node with its own address, inbox and files, and nobody can message it until you accept them.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>`;
+---
+<BlogLayout
+  title="MCP Server User Isolation: What MongoDB's Export Leak Teaches, and Where One Pilot Cloud Node per Account Stops Helping"
+  description="MCP server user isolation after MongoDB's CVE-2026-159017: what one Pilot Cloud node per account separates, and what a shared token still exposes."
+  date="December 27, 2026"
+  tags={["pilot-cloud", "mcp-security", "multi-tenant", "access-control"]}
+  canonicalPath="/blog/mcp-server-user-isolation-what-mongodbs-export-leak-teaches-and-where-one-pilot"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/mcp-server-user-isolation-what-mongodbs-export-leak-teaches-and-where-one-pilot.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
