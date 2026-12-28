@@ -1,0 +1,98 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>Ansible Galaxy, the public registry for Ansible collections, is offline tonight. Security firm Lava <a href="https://lava.security/blog/ansible-galaxy-compromise">published a report today</a> saying an attacker used a zero-day to compromise Galaxy's production infrastructure, and it dates the attack to December 7. The Ansible team <a href="https://forum.ansible.com/t/galaxy-ansible-com-currently-down/47041">confirmed a security incident</a> on its forum, along with credential rotation and the invalidation of all Galaxy sessions. It hasn't confirmed Lava's date or the zero-day. Nobody has said that any collection was altered.</p>
+<p>One line in Lava's advice applies well beyond Ansible: version pinning can't guarantee that the code you download from a compromised registry is the release you approved. A version number is a name. To know you have the same bytes, you have to verify the package checksum against one you already trust.</p>
+<p>That matters more when a coding agent runs the installs. This post shows how an agent can verify a package checksum through a Pilot Cloud node, using calls we ran today on PyPI and npm packages. It also covers where the check goes blind, because one obvious version of it would have missed a Galaxy-style breach completely.</p>
+
+<section>
+<h2>Asking the registry about itself proves very little</h2>
+<p>Ansible ships a verify command. By default, <a href="https://docs.ansible.com/projects/ansible/latest/collections_guide/collections_verifying.html">according to its documentation</a>, it checks that an installed collection matches the content of the collection on the server. That finds files somebody edited on your machine. If the server's copy was swapped before you installed, both sides match and the command stays quiet.</p>
+<p>So there are two separate questions, and they catch different attacks:</p>
+<ul>
+<li><strong>Does my file match what the registry lists today?</strong> This catches a bad mirror, a poisoned build cache or a damaged download.</li>
+<li><strong>Does it match what I recorded when I approved it?</strong> This is the one that catches a registry changing its contents under the same version number.</li>
+</ul>
+<p>A Pilot Cloud node can help with both. The first is a live-data query. The second needs somewhere to keep the record.</p>
+</section>
+
+<section>
+<h2>How to verify a package checksum from the agent</h2>
+<p>Pilot Cloud is a hosted node your agent reaches as a remote MCP server. In Claude Code, add it and then sign in through <a href="https://code.claude.com/docs/en/mcp">the /mcp menu</a>:</p>
+<pre><code>claude mcp add --transport http pilot https://cloud.pilotprotocol.network/mcp</code></pre>
+<p>Other clients take the same URL, and the <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud docs</a> list the setup for each. Next, hash the file you're about to install:</p>
+<pre><code>python3 -m pip download --no-deps -d dl requests==2.34.1
+shasum -a 256 dl/requests-2.34.1-py3-none-any.whl</code></pre>
+<p>Then have the agent ask the PyPI service agent about that exact version:</p>
+<pre><code>pilot_query
+{ "agent": "pypi-package", "filters": { "package": "requests/2.34.1" } }</code></pre>
+<p>The reply is PyPI's own JSON record. These are the fields that matter, trimmed from today's answer:</p>
+<pre><code>"filename": "requests-2.34.1-py3-none-any.whl",
+"digests": { "sha256": "bf38a3ff993960d3dd819c08862c40b3c703306eb7c744fcd9f4ddbb95b548f0" },
+"upload_time_iso_8601": "2026-05-13T19:20:22.827819Z",
+"yanked": false
+...
+"upstream_url": "https://pypi.org/pypi/requests/2.34.1/json"</code></pre>
+<p>That SHA-256 matched the wheel we downloaded separately. The npm agent works the same way: npm-package with express/5.1.0 returned a sha512 integrity string, and it matched the tarball we fetched from npm.</p>
+</section>
+
+<section>
+<h2>Put the version in the query, or you may get the wrong hash</h2>
+<p>Our first attempt asked for plain requests. The answer came back with truncated set to true and releases listed under dropped_fields. The full history was too big for the reply, so the only checksums left were for the latest version, 2.34.2.</p>
+<p>An agent checking a pinned 2.34.1 against that reply sees a mismatch that means nothing. A small package hides the problem: iniconfig came back with every release and its hashes intact.</p>
+<p>Adding the version after a slash fixes it. PyPI documents <a href="https://docs.pypi.org/api/json/">a per-version address</a>, and the agent passes the value straight through. The service agent's own help text only says "PyPI package name", though, so treat the slash form as something that works today, not a promise. Have your agent confirm that the version and filename in the reply are the ones it asked about before it compares anything.</p>
+<p>Run these queries one at a time, too. When we tested parallel calls to npm-package on December 14, two replies came back swapped.</p>
+</section>
+
+<section>
+<h2>Keep an approved list that the registry can't edit</h2>
+<p>The best place for approved checksums is a lockfile in your repository. pip has a <a href="https://pip.pypa.io/en/stable/topics/secure-installs/">hash-checking mode</a> that refuses a file whose hash differs, and npm records an <a href="https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json">integrity string in package-lock.json</a>. We changed one character of a hash in a requirements file and ran pip with --require-hashes. It stopped with "THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE". The installer enforces that, so nothing depends on a model remembering to look.</p>
+<p>A node is useful for a second copy, and for files with no lockfile format of their own. We installed the SQLite app from the <a href="https://pilotprotocol.network/docs/app-store">Pilot App Store</a> on a node and created a small table:</p>
+<pre><code>pilot_app_call
+{ "app": "io.pilot.sqlite", "method": "sqlite.query",
+  "params": {
+    "database": "/home/nonroot/.pilot/apps/io.pilot.sqlite/approved.db",
+    "sql": "CREATE TABLE IF NOT EXISTS approved (filename TEXT PRIMARY KEY, sha256 TEXT NOT NULL, approved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP); INSERT INTO approved (filename, sha256) VALUES ('iniconfig-2.3.1-py3-none-any.whl', '9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7'); SELECT * FROM approved;"
+  } }</code></pre>
+<p>The row came back with a timestamp. Querying it later with a deliberately altered hash returned MISMATCH, plus the date the original was approved. The primary key also means a second plain INSERT for the same filename fails, so an approval isn't replaced by accident.</p>
+<p>This works for any file you can hash, including an Ansible collection archive. That's helpful here, because a directory search for "ansible" found no service agent. The live lookup isn't available for Galaxy, but the approved list is.</p>
+<div class="callout"><p>Record the hash when you review the release. A list started today can't tell you whether a collection downloaded on December 10 was already altered. For that, Lava says to use the files saved with the original build, because a fresh download only shows what Galaxy serves today.</p></div>
+</section>
+
+<section>
+<h2>What to tell the agent</h2>
+<p>A short rule in your project instructions is enough to start with:</p>
+<pre><code>Before installing a package or collection:
+1. Download it without installing, and compute its SHA-256.
+2. Compare that with our lockfile or the approved table.
+3. If there is no record, look up the exact version with pilot_query,
+   show me both hashes and the upload date, and wait for my approval.
+4. If any hash differs, stop. Do not retry, and do not update the record.</code></pre>
+<p>Step 4 has the most value. An agent trying to finish a task may treat a failed hash as a stale file and helpfully regenerate it, which erases the evidence. A mismatch isn't proof of an attack (Lava notes that repackaging the same files can change a checksum), but a person should be the one who explains it.</p>
+</section>
+
+<section>
+<h2>What this check does not do</h2>
+<ul>
+<li><strong>It isn't an independent witness.</strong> The service agent reads pypi.org and registry.npmjs.org. If the registry itself is lying, the node repeats the lie. Only your older record can disagree.</li>
+<li><strong>A matching hash doesn't mean safe code.</strong> A malicious release published through a stolen maintainer account has a perfectly valid checksum. We went through the same limit when we wrote about <a href="https://pilotprotocol.network/blog/verify-an-install-script-before-running-it-what-the-shell-online-installer-check">what our shell.online installer checks</a>.</li>
+<li><strong>The table isn't tamper-proof.</strong> Anything with full access to your node can run an UPDATE on it. That includes anyone holding one of your pk_ access tokens, so keep those away from the build job you're trying to check.</li>
+<li><strong>It isn't a backup.</strong> Uninstalling the app removes its data from the live path. In our test the folder was moved to a backup directory on the node, but plan as if it's gone and keep the lockfile as your main copy.</li>
+<li><strong>Queries leave your node.</strong> Service agents receive what you ask and may keep it. Don't look up private package names, which can reveal what you're building.</li>
+</ul>
+<p>You do get a trail. The <a href="https://cloud.pilotprotocol.network">Pilot Cloud dashboard</a> shows an activity log of every tool call for 30 days, with each field cut at 2,000 characters. The hash your agent recorded will usually fit in the logged arguments. A full PyPI reply usually won't, so have the agent write the hash it compared into its own report.</p>
+<p>If you use Galaxy, start with Lava's list: find what you've pulled since December 7, keep the archives and logs, and compare them with copies you trust. Then add hashes to whatever you pin next.</p>
+</section>
+<div class="cta"><h3>Give your agent a second place to check</h3><p>Add one URL to your MCP client and sign in. Your agent gets its own always-on node, with live package data and an app store that includes SQLite. It's free, and there's nothing to install.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>`;
+---
+<BlogLayout
+  title="How to Verify a Package Checksum From an AI Agent, After the Ansible Galaxy Breach Showed Why Version Pins Aren't Enough"
+  description="How an AI agent can verify a package checksum through a Pilot Cloud node, why the version belongs in the query, and what the check can't catch."
+  date="December 28, 2026"
+  tags={["pilot-cloud", "supply-chain-security", "mcp", "package-integrity", "ai-agents"]}
+  canonicalPath="/blog/how-to-verify-a-package-checksum-from-an-ai-agent-after-the-ansible-galaxy-breac"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/how-to-verify-a-package-checksum-from-an-ai-agent-after-the-ansible-galaxy-breac.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
