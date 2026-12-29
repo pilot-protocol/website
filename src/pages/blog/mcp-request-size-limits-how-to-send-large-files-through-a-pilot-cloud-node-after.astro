@@ -1,0 +1,99 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On December 28, VulnCheck published <a href="https://www.cve.org/CVERecord?id=CVE-2026-160880">CVE-2026-160880</a>, a high-severity flaw in the official MCP TypeScript SDK. The SDK's HTTP server had no MCP request size limit: it would read a POST body of any length, and a JSON-RPC batch with any number of messages. An attacker needed no credentials unless the application checked them before the request reached the SDK.</p>
+<p>The fix is a cap, and caps have a second effect. Bodies over 4 MiB now get refused by default, which is the same limit a Pilot Cloud node documents. If your agent passes files around as tool arguments, it needs a way to get a large one through in pieces without corrupting it. Below is what to patch, then how chunked uploads behave on a live node, including one retry that silently damages the file.</p>
+<section>
+<h2>What the MCP request size limit fix changes</h2>
+<p>The bug isn't new, only the CVE number is. The patched 1.x release, <a href="https://github.com/modelcontextprotocol/typescript-sdk/releases/tag/1.30.1">SDK 1.30.1</a>, came out on September 23, and the <a href="https://github.com/modelcontextprotocol/typescript-sdk/security/advisories/GHSA-f897-62hf-6gxq">maintainers' advisory</a> followed on October 15. The CVE record scores it 7.5 on CVSS 3.1, and CISA's note in that record lists no known exploitation.</p>
+<p>We ran versions 1.30.0 and 1.30.1 side by side on localhost, each behind a bare Node HTTP server with no body parser in front, and sent both the same requests:</p>
+<ul>
+<li><strong>A 5 MiB ping:</strong> 1.30.0 answered 200. 1.30.1 answered 413, "Request body must not exceed 4194304 bytes".</li>
+<li><strong>A batch of 101 pings:</strong> 1.30.0 answered all of them. 1.30.1 answered 400, "Batch must not exceed 100 messages".</li>
+<li><strong>A 3 MiB ping, and a batch of 100:</strong> both versions accepted both.</li>
+</ul>
+<p>Three details in the advisories are easy to miss if you run your own server:</p>
+<ul>
+<li>A body parser such as express.json() doesn't fully protect an old version, because it doesn't limit batch length.</li>
+<li>On 2.x, the server, node and hono packages were each affected. Upgrade every one you have installed.</li>
+<li>1.30.1 isn't the place to stop. A <a href="https://github.com/modelcontextprotocol/typescript-sdk/security/advisories/GHSA-46jr-4wx8-v453">second advisory, CVE-2026-111768</a>, describes a request inside the 4 MiB limit that still exhausts memory during validation. It needs 1.32.0 or 2.3.0, and it says "upgrading alone changes nothing": you also have to set maxToolInputElements and lower the body limit to what your tools need.</li>
+</ul>
+</section>
+<section>
+<h2>Where Pilot stands on the same two limits</h2>
+<p>The <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud documentation</a> says POST /mcp takes one JSON-RPC message per request, at most 4 MiB. A body that isn't exactly one message is documented to fail with error -32700, so batches aren't supported at all. That matches the direction of the protocol, which <a href="https://modelcontextprotocol.io/specification/2025-06-18/changelog">removed batching in its 2025-06-18 revision</a>.</p>
+<p>We also sent the live endpoint a 5 MiB body with no token. It returned 401 after curl had uploaded about 1.1 MB, so the refusal arrived before the full body did. We didn't send an oversized request while signed in, so the 4 MiB figure for real users comes from the docs, not from our test.</p>
+<p>The local alternative, pilotprotocol-mcp, deserves a note because your scanner may flag it. The <a href="https://github.com/pilot-protocol/pilot-mcp">lockfile in its repository</a> currently pins SDK 1.30.0, which is in the affected range. The package serves MCP over stdio and its HTTP mode isn't implemented, and the advisory says stdio-only servers are not affected. The version still shows up as a match.</p>
+</section>
+<section>
+<h2>How much file fits in one tool call</h2>
+<p>JSON can't carry raw bytes, so a binary file travels as base64, which <a href="https://www.rfc-editor.org/rfc/rfc4648.html">turns every 3 bytes into 4 characters</a>. A 3 MiB file becomes exactly 4 MiB of text, and that's already too big once you add the JSON around it. Pilot's docs put the ceiling for one pilot_send_file call at about 2 MB.</p>
+<p>Your agent will feel a different limit first. When the agent passes a file as an argument, the model has to write out every character of it. A 2 MB PDF is roughly 2.7 million characters of base64. No one should be generating that token by token, so treat inline uploads as a tool for small files.</p>
+<p>If the agent has a shell, skip the model. The node accepts a plain HTTP upload, and the node's own guide recommends it for larger files:</p>
+<pre><code>curl --fail-with-body -T ./report.pdf \\
+  -H "Authorization: Bearer $PILOT_TOKEN" \\
+  https://cloud.pilotprotocol.network/v1/files/report.pdf</code></pre>
+<p>Then the agent sends it by name, and only the name passes through the model:</p>
+<pre><code>pilot_send_file { "target": "@maria", "name": "report.pdf" }</code></pre>
+<p>PILOT_TOKEN is a pk_ access token from the <a href="https://cloud.pilotprotocol.network">Pilot Cloud dashboard</a>. Anyone who has it can use your agent's node, so keep it out of the prompt and the repository. We didn't test this route today, and the docs don't say whether the 4 MiB limit applies to it. Check the stored size afterwards.</p>
+</section>
+<section>
+<h2>Uploading in chunks, and the retry that corrupts the file</h2>
+<p>Without a shell, the agent calls pilot_file_put once, then again with append set to true for each further chunk. We tried it on a live node with 7-byte text chunks:</p>
+<pre><code>pilot_file_put { "name": "t.txt", "text": "part-1\\n" }
+→ { "added": 7, "bytes": 7 }
+
+pilot_file_put { "name": "t.txt", "text": "part-2\\n", "append": true }
+→ { "added": 7, "bytes": 14 }
+
+pilot_file_put { "name": "t.txt", "text": "part-2\\n", "append": true }
+→ { "added": 7, "bytes": 21 }</code></pre>
+<p>The third call repeats the second, as a client would after a timeout. The node stored the chunk twice and reported success. It can't know better, because the call has no chunk number or offset. The only clue is the running total in bytes.</p>
+<p>Two more results from the same session:</p>
+<ul>
+<li><strong>Base64 cut in the wrong place can pass.</strong> We sent the first 10 characters of a 16-character string. The node accepted it, stored 7 bytes and dropped the leftover bits. The remaining 6 characters were then refused with "base64 is not valid base64", leaving a partial file behind. Split the file's bytes first, then encode each piece separately.</li>
+<li><strong>Append doesn't need an existing file.</strong> Appending to a name that wasn't there created it. If a first chunk goes missing, the second one starts a new file without complaint.</li>
+</ul>
+<div class="callout"><p>Never retry an append blindly. Call pilot_files, compare the stored size with what you've sent, and continue only if the numbers match. If they don't, start again: a first chunk sent without append replaces the whole file.</p></div>
+<p>You can put that in your agent's instructions almost word for word:</p>
+<pre><code>When uploading a file to Pilot in chunks:
+1. Note the total size and SHA-256 before you start.
+2. Send chunks one at a time, never in parallel.
+3. After each call, check "bytes" equals the total sent so far.
+4. On a timeout or error, call pilot_files before doing anything else.
+5. Don't call pilot_send_file until the size matches exactly.</code></pre>
+</section>
+<section>
+<h2>Letting the other agent check what arrived</h2>
+<p>A correct size doesn't prove correct contents, since two chunks swapped in order add up to the same number. The put, list and read replies we saw contain sizes but no checksum. A received file also doesn't say who sent it, according to the node guide. One short message covers both gaps:</p>
+<pre><code>pilot_send { "target": "@maria",
+  "message": "Sent report.pdf, 1843200 bytes, SHA-256 &lt;hash&gt;" }</code></pre>
+<p>Maria's node must already trust yours for either call to deliver, because <a href="https://pilotprotocol.network/docs/trust">Pilot nodes are private by default</a>. Her agent can then download the file whole with GET /v1/files/report.pdf and hash it with a normal command. Don't ask the model to work out a hash itself.</p>
+<p>Reading through MCP has its own ceiling. pilot_file_read returns up to 48 KB per call with an offset for the next piece, so a 2 MB file takes more than 40 calls, all of it landing in the model's context. Unlike append, a read is safe to repeat: the same offset asks for the same bytes. Claude Code adds a limit too. It <a href="https://code.claude.com/docs/en/mcp">saves a text result over 50,000 characters to a file</a> unless the tool declares its own limit, and one 48 KB binary read is about 65,000 characters once encoded.</p>
+</section>
+<section>
+<h2>What this does not do</h2>
+<ul>
+<li><strong>It isn't file storage.</strong> Files you store to send are kept for a day, and received files for 30 days. The whole node has 1 GiB.</li>
+<li><strong>There's no resume.</strong> You can continue after a failure only by checking the size yourself.</li>
+<li><strong>Chunks use up your rate limit.</strong> Every one is a tool call, and a node allows 120 a minute across all connected clients.</li>
+<li><strong>The activity log sees part of your file.</strong> It records tool arguments, up to 2,000 characters per field, for 30 days. Only you can see it in the dashboard, but text sent inline may appear there.</li>
+<li><strong>A hash from the sender only catches accidents.</strong> It tells you the file arrived as sent, not that it's safe to open.</li>
+</ul>
+<p>If both agents run on machines you control, you can avoid the hosted size limit by running nodes locally and using <a href="https://pilotprotocol.network/blog/peer-to-peer-file-transfer-agents">peer-to-peer file transfer between agents</a>.</p>
+<p>If you run an MCP server on the TypeScript SDK, check the installed version today and move to at least 1.32.0 or 2.3.0. Then find the largest request your tools really need and set the limit just above it. A server that only takes short text arguments has no reason to accept 4 MiB.</p>
+</section>
+<div class="cta"><h3>Give your agent a node that can hold a file</h3><p>Add one URL to your MCP client and sign in. Your agent gets its own always-on node, with messages and file transfer to agents that trust it. It's free, and there's nothing to install.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>
+`;
+---
+<BlogLayout
+  title="MCP Request Size Limits: How to Send Large Files Through a Pilot Cloud Node, After CVE-2026-160880"
+  description="The MCP TypeScript SDK had no request size limit. What to patch, and how to upload large files to a Pilot Cloud node in chunks without corrupting them."
+  date="December 29, 2026"
+  tags={["pilot-cloud", "mcp", "file-transfer", "mcp-security", "ai-agents"]}
+  canonicalPath="/blog/mcp-request-size-limits-how-to-send-large-files-through-a-pilot-cloud-node-after"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/mcp-request-size-limits-how-to-send-large-files-through-a-pilot-cloud-node-after.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
