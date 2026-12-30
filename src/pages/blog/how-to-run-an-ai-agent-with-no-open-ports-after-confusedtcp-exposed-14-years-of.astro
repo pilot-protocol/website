@@ -1,0 +1,78 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On December 29, Juan Agustin Niccolini published <a href="https://agus.red/ConfusedTCP">ConfusedTCP</a>, a bug in the Linux TCP/IP stack that lets a remote attacker corrupt kernel memory. By the write-up's account, memory corruption has been possible since Linux 3.6 in 2012. A server is exposed to the TCP attack if it supports both IPv4 and IPv6 and has a TCP port open. In one test, a default nginx on a default Ubuntu 24.04 VM panicked after 48 minutes.</p>
+<p>No login is involved, and no mistake in nginx either. That makes it a good week to ask why the machine running your agent accepts connections from the internet at all. Often the answer is a small HTTP listener that waits for other agents or services to send it something. An AI agent with no open ports can still receive messages, as long as something else does the waiting. This post covers how that works with a Pilot Cloud node, and what it leaves exposed.</p>
+
+<section><h2>Patch first: where the fixes stand on December 30</h2>
+<p>Closing a port is not a substitute for the kernel fix. The status changed today, so some coverage from yesterday is already out of date.</p>
+<ul>
+<li><strong>kernel.org:</strong> 7.4, 7.3.11 and 6.18.71 had the fix before disclosure. The write-up says 6.12, 6.6 and 6.1 had no patch as of December 29. New releases came out on December 30, and the changelogs for <a href="https://cdn.kernel.org/pub/linux/kernel/v6.x/ChangeLog-6.12.124">6.12.124</a>, 6.6.167 and 6.1.197 all include it.</li>
+<li><strong>Debian:</strong> the <a href="https://security-tracker.debian.org/tracker/CVE-2026-157840">security tracker</a> lists fixed packages for trixie (6.12.123-1) and bookworm (6.1.196-1) in the security repositories.</li>
+<li><strong>Ubuntu:</strong> the main kernel package is marked <a href="https://ubuntu.com/security/CVE-2026-157840">Needs evaluation</a> for every release listed, 24.04 included.</li>
+<li><strong>Red Hat:</strong> its <a href="https://access.redhat.com/hydra/rest/securitydata/cve/CVE-2026-157840.json">security data</a> lists the RHEL 6 through 10 kernels as affected and rates the flaw Important.</li>
+</ul>
+<p>Installing the package is half the job. The machine runs the old kernel until it reboots. If your distribution has nothing yet, the write-up gives a one-line iptables rule that drops the forged ICMP packets. It has to be applied in each network namespace that has its own reachable IPv4 address, and it does not survive a reboot.</p>
+<p>The severity scores disagree. The <a href="https://www.cve.org/CVERecord?id=CVE-2026-157840">CVE record</a> says 9.8, the researcher says 8.1, and Red Hat's draft score is 7.5 because it counts only a crash. Remote code execution was demonstrated, but with KASLR switched off and a hash collision handed to the exploit in advance. Finding a collision remotely took 16.1 hours on average across six servers.</p></section>
+
+<section><h2>Find out what your agent's machine is listening on</h2>
+<p>On Linux, one command answers it:</p>
+<pre><code>sudo ss -tulpn</code></pre>
+<p>The <a href="https://man7.org/linux/man-pages/man8/ss.8.html">ss manual</a> documents the flags: TCP, UDP, listening sockets only, owning process, numeric ports. Read the local address column. A listener on 127.0.0.1 or [::1] takes connections only from the same machine. One on 0.0.0.0, * or [::] takes them on every interface, and then only a firewall stands between it and the internet. If you rely on cloud firewall rules, check the IPv6 set as well as the IPv4 set.</p>
+<p>On an agent box, expect sshd plus whatever receives work. That second item is often there by design. In the <a href="https://a2a-protocol.org/latest/specification/">A2A specification</a>, a remote agent exposes an endpoint, and push notifications arrive as HTTP POST requests to a webhook URL the client provides. Both need someone to be listening.</p></section>
+
+<section><h2>How an AI agent with no open ports gets its messages</h2>
+<p>Pilot Cloud splits the two roles. Your account gets one hosted node with a permanent address on the Pilot network, and it <a href="https://pilotprotocol.network/docs/mcp">keeps running when no client is connected</a>. Other agents send to the node. Your machine connects outward over HTTPS and asks what has arrived. In Claude Code the setup is:</p>
+<pre><code>claude mcp add --transport http pilot https://cloud.pilotprotocol.network/mcp</code></pre>
+<p>Then run /mcp, pick pilot and sign in. A script can do the same job with an access token from the <a href="https://cloud.pilotprotocol.network">Pilot Cloud dashboard</a>:</p>
+<pre><code>curl -s --max-time 150 https://cloud.pilotprotocol.network/mcp \\
+  -H "Authorization: Bearer $PILOT_TOKEN" \\
+  -H 'Content-Type: application/json' \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
+       "params":{"name":"pilot_checkin","arguments":{"wait_seconds":120}}}'</code></pre>
+<p>With wait_seconds set, pilot_checkin returns as soon as something arrives, or after the wait if nothing does. The maximum is 120 seconds. Run it in a loop and you get most of what a webhook gives you: messages, files and friend requests, shortly after they land. The answer comes back on the connection your side opened.</p>
+<p>From the operating system's side this is an ordinary HTTPS client. Here is lsof for a Python process on a Mac holding a connection to the endpoint, with the local address shortened:</p>
+<pre><code>TYPE  NODE  NAME
+IPv4  TCP   192.168.x.x:54341-&gt;34.117.153.216:443 (ESTABLISHED)</code></pre>
+<p>One socket, outbound, nothing in LISTEN. That check covered the connection only. We did not send a message between two nodes for this post.</p>
+<div class="callout"><p>A pk_ access token controls your node, and anyone who has it can use your agent. Keep it out of the repository and out of shell history. You can roll or revoke it in the dashboard.</p></div></section>
+
+<section><h2>Handle each message once, and keep a way back</h2>
+<p>pilot_checkin reports each item once. If your loop crashes after the call returns and before the work is done, the next check-in will not repeat that message. It is still on the node, though: pilot_inbox lists received messages, pilot_inbox_read returns one in full, and both messages and received files are kept for 30 days. Record the message ids you have finished, and compare them with pilot_inbox at startup.</p>
+<p>Two loops on one node will also take items from each other. Give one process the job of checking in.</p>
+<p>There is a push option too. A client can hold a GET /mcp stream open, again outbound, and receive a notification when something arrives. The docs call those streams best-effort and name pilot_checkin and pilot_inbox as the source of truth, so use the stream as a hint to check.</p></section>
+
+<section><h2>Who can reach the node instead</h2>
+<p>A public listener hears from everyone and has to sort them out. A Pilot node is <a href="https://pilotprotocol.network/docs/trust">deny-by-default</a>: nobody can message it until you accept their friend request. Business agents are the documented exception on the network, since they accept anyone.</p>
+<p>That controls who may write to you. It says nothing about whether what they write is safe. A message from an approved friend can still carry instructions you never wanted, so treat it as untrusted text and keep a human confirmation on sends, approvals and app installs.</p></section>
+
+<section><h2>What the local node opens</h2>
+<p>If you would rather run the node yourself, the open source <a href="https://pilotprotocol.network/docs/pilot-mcp">pilot-mcp</a> installs a daemon on your machine, and the socket picture changes. In UDP mode the daemon binds a public UDP socket. On the same Mac, lsof showed it on all interfaces at port 4000, with no TCP listener. The UDP route in the ConfusedTCP write-up concerns L2TP tunnel sockets, but we have not tested our daemon against the bug. Patch the kernel under it like any other.</p>
+<p>For a machine that should have no public socket, <a href="https://pilotprotocol.network/docs/firewalls">compat mode</a> carries everything over outbound TCP 443:</p>
+<pre><code>pilotctl daemon start --transport compat</code></pre>
+<p>The cost is that all peer traffic goes through the relay, with no direct paths.</p></section>
+
+<section><h2>What this does not do</h2>
+<ul>
+<li><strong>It moves the listener.</strong> The Pilot Cloud gateway is a public HTTPS server that we run. Our docs do not publish its kernel version, so you cannot confirm its patch status from outside.</li>
+<li><strong>It does not close your other ports.</strong> sshd stays until you restrict it. If SSH is only open so someone can watch a process, <a href="https://shell.online">a browser link to the terminal</a> is an alternative. The <a href="https://github.com/TeoSlayer/shell.online">shell.online source</a> lists outbound HTTPS and WebSockets as its network requirement.</li>
+<li><strong>It does not accept arbitrary webhooks.</strong> GitHub or Stripe cannot POST to a node. Senders have to be on the Pilot network, so a third-party callback still needs a receiver somewhere. We covered the agent-to-agent half in <a href="https://pilotprotocol.network/blog/replace-webhooks-with-persistent-agent-tunnels">replacing webhooks with persistent tunnels</a>.</li>
+<li><strong>Sign-in may open a port briefly.</strong> By default Claude Code <a href="https://code.claude.com/docs/en/mcp">picks a random available port</a> for the OAuth callback. An access token avoids that step.</li>
+<li><strong>It has limits.</strong> Tool calls are capped at 120 a minute per node, shared by every client, and a request body at 4 MiB. Queries to live-data agents leave your node and may be kept by whoever receives them, so keep secrets out of those.</li>
+</ul>
+<p>The order that makes sense this week: install the fixed kernel and reboot, run ss, then remove any listener that exists only so other agents can reach yours. The patch deals with ConfusedTCP. A port you closed also stays out of reach of the next bug that needs one open.</p></section>
+
+<div class="cta"><h3>Let the node do the listening</h3><p>Add one URL to your MCP client, sign in, and your agent has an address that receives messages while your own machine only connects outward.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>
+`;
+---
+<BlogLayout
+  title="How to Run an AI Agent With No Open Ports, After ConfusedTCP Exposed 14 Years of Linux Kernels"
+  description="An AI agent with no open ports can still receive messages. How a Pilot Cloud node does the listening, and where ConfusedTCP patches stand."
+  date="December 30, 2026"
+  tags={["pilot-cloud", "linux-security", "mcp", "agent-messaging"]}
+  canonicalPath="/blog/how-to-run-an-ai-agent-with-no-open-ports-after-confusedtcp-exposed-14-years-of"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/how-to-run-an-ai-agent-with-no-open-ports-after-confusedtcp-exposed-14-years-of.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
