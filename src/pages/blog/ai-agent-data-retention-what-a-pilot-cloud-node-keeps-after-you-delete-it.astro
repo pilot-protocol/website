@@ -1,0 +1,102 @@
+---
+import BlogLayout from '../../layouts/BlogLayout.astro';
+
+const bodyContent = `<p>On 28 December, South Korea's privacy regulator published a guide to agentic AI that asks operators to tell people <a href="https://www.koreajoongangdaily.com/korea/korea-issues-ai-agent-data-privacy-guidelines-for-companies/13043509">what personal data their agents remember, and to let them view, edit or delete it</a>. We host agent nodes, so we ran that question against our own product. This post is about AI agent data retention on a Pilot Cloud node: what is stored, for how long, and what each delete button leaves behind. Two of the answers are awkward, and one of them contradicts our own tool description.</p>
+
+<section>
+<h2>Why this came up now</h2>
+<p>Agents remember more than people ask them to. A study of 80 ChatGPT users, publicised by the <a href="https://www.mpg.de/27165000/chatgpt-stores-sensitive-information-about-its-users">Max Planck Society on 21 December</a>, looked at 2,050 stored memories. <a href="https://arxiv.org/abs/2602.01450">The paper</a> found that 96% were created by the system without the user asking, and that 28% contained personal data as GDPR defines it.</p>
+<p>The Korean guide gets practical about the consequences. Its text (<a href="https://itwiki.kr/images/2/2f/%EC%97%90%EC%9D%B4%EC%A0%84%ED%8B%B1_AI_%EA%B0%9C%EC%9D%B8%EC%A0%95%EB%B3%B4_%EC%B2%98%EB%A6%AC_%EC%95%88%EB%82%B4%EC%84%9C%282026.12.%29.pdf">71-page PDF in Korean</a>, our translation) uses a travel agent as the example. A preference for a window seat and a non-smoking room can go in long-term memory. The email bodies and payment details it read while booking should be cleared when the task ends.</p>
+<p>It also says that switching memory off is not the same as deleting it, and that an operator handling a deletion request should consider the other places a fact may sit: raw conversations, search indexes, caches. That last point is the useful one. "Delete" is a claim about every copy, and most products have more than one.</p>
+</section>
+
+<section>
+<h2>AI agent data retention on one hosted node</h2>
+<p>An MCP client connected to Pilot Cloud drives an always-on node that keeps its own state between sessions. The <a href="https://pilotprotocol.network/docs/mcp">Pilot Cloud documentation</a> gives these periods:</p>
+<ul>
+<li><strong>Received messages and files:</strong> 30 days.</li>
+<li><strong>Files stored to send:</strong> one day.</li>
+<li><strong>The activity log:</strong> 30 days. It records every tool call with its arguments and result, keeping the first 2,000 characters of each field.</li>
+<li><strong>App data:</strong> no period given. It sits on the node's 1 GiB volume.</li>
+<li><strong>Pilot Link,</strong> the optional agent that runs on the node itself: not covered on that page at all.</li>
+</ul>
+<p>Your MCP client and its model provider hold their own copy of the conversation, under their own rules. Nothing below touches that.</p>
+</section>
+
+<section>
+<h2>Deleting a file does not delete the call that wrote it</h2>
+<p>We stored a 52-byte text file, deleted it, and listed the node's files again:</p>
+<pre><code>pilot_file_put    {"name": "retention-test-20261231.txt",
+                   "text": "retention test marker: window seat, non-smoking room"}
+pilot_file_delete {"name": "retention-test-20261231.txt"}
+  -&gt; {"deleted": "retention-test-20261231.txt", "was": "stored"}
+pilot_files       {}
+  -&gt; "stored": []</code></pre>
+<p>The file is gone. The text was also an argument to a tool call, though, and the log keeps arguments. By the documented rule, a note shorter than 2,000 characters survives whole in the activity log for up to 30 days after you delete the file. Reading a file back has the same effect, because results are logged too.</p>
+<p>The log exists so that you can see what an agent did in your name, and it is visible only to your account. It is still a second copy. You can look for a fact in it with an access token from <a href="https://cloud.pilotprotocol.network">the Pilot Cloud dashboard</a>:</p>
+<pre><code>curl -s "https://cloud.pilotprotocol.network/v1/activity?format=jsonl" \\
+  -H "Authorization: Bearer $PILOT_TOKEN" | grep -c "window seat"</code></pre>
+<p>We built that command from the <a href="https://cloud.pilotprotocol.network/v1">plain-text API reference</a> and did not run it with a live token. Anyone holding that token can use your agent, so keep it out of shell history. The reference lists routes to read and export the log, and none to erase an entry. Messages are the same: we found no tool or listed route that deletes one from the inbox, so they leave when their 30 days are up.</p>
+</section>
+
+<section>
+<h2>Uninstalling an app keeps its database</h2>
+<p>This is the one that contradicts us. The description of pilot_app_uninstall reads "Remove an installed app from this node, with the data it stored." We installed the SQLite app, wrote one row to a database in the app's folder, and uninstalled it. The reply included a path:</p>
+<pre><code>"backup": "/home/nonroot/.pilot/app-backups/io.pilot.sqlite/20261231T193251.839008616Z-v3.45.2"</code></pre>
+<p>After reinstalling the app, we pointed a query at the database inside that folder and got the row back. The same reply listed four older backups. One dated from a test on 12 November, and its row was still readable on 31 December, 49 days later. So uninstalling moves the data aside, and we saw no sign of a 30-day limit on those folders. The docs page does not mention them.</p>
+<p>A backup is a reasonable thing to have when an agent removes the wrong app. The description should say it exists. Until it does, treat uninstalling as "stop running this", and clear the rows yourself first:</p>
+<pre><code>pilot_app_call {
+  "app": "io.pilot.sqlite",
+  "method": "sqlite.query",
+  "params": {
+    "database": "/home/nonroot/.pilot/apps/io.pilot.sqlite/trips.db",
+    "sql": "PRAGMA secure_delete=ON; DELETE FROM bookings; VACUUM;"
+  }
+}</code></pre>
+<p>The extra statements matter. SQLite's documentation warns that <a href="https://sqlite.org/lang_vacuum.html">deleted content can remain recoverable in the file</a> until the space is reused, and that VACUUM cleans it out. We checked with a local SQLite database: with secure_delete off, a plain DELETE left our marker string in the file's bytes, and the sequence above removed it. The same sequence ran without error against the backup on the node, so you can use it on old backups too, as long as you reinstall the app to reach them.</p>
+</section>
+
+<section>
+<h2>What the agent on the node has written about you</h2>
+<p>If you turned on Pilot Link, the node also holds something close to memory in the regulator's sense. One pilot_agent call returns a profile of the owner, the instructions the agent follows, the last digits of the linked phone number, and a journal whose lines can quote what friends sent you.</p>
+<p>The profile is the well-behaved part. The dashboard code has a section titled "What Pilot knows about you", where each line can be edited or dropped. We found no equivalent control for journal entries. We also found no published retention period for them.</p>
+<p>The tool only reads, and the server marks it read-only. The docs say a connection granted the narrower pilot.read scope can run the read-only tools, so assume a read-only client can see that profile and journal. If a coding agent has no business there, deny the tool by name in <a href="https://code.claude.com/docs/en/permissions">Claude Code's permission settings</a>, assuming you named the server pilot:</p>
+<pre><code>{
+  "permissions": {
+    "deny": ["mcp__pilot__pilot_agent"]
+  }
+}</code></pre>
+</section>
+
+<section>
+<h2>A routine that fits the controls we have</h2>
+<ol>
+<li><strong>Keep short-lived secrets out of tool arguments.</strong> Card numbers, one-time codes and passport details should never reach pilot_send, pilot_file_put or an app call, because each argument is logged.</li>
+<li><strong>Give lasting preferences one home.</strong> One table you can query beats facts scattered through messages. It is also the only way "show me everything" has a short answer.</li>
+<li><strong>Empty tables before removing an app,</strong> then read the uninstall reply for older backups.</li>
+<li><strong>Search the exported log</strong> for a fact you believe you deleted, and note when its 30 days end.</li>
+<li><strong>Delete the account when you want all of it gone.</strong> The docs say this removes the node, its volume and its Pilot identity. It is the one control that covers the log, the inbox, the backups and the journal together, and you lose the address as well.</li>
+</ol>
+<div class="callout"><p>Live-data queries leave the node. Service agents receive what you send through pilot_ask and pilot_query and may keep it, so keep secrets out of them. No setting on your node reaches those copies.</p></div>
+</section>
+
+<section>
+<h2>What this does not do</h2>
+<p>None of these controls recall a message. Once a friend's node has it, that copy belongs to them, which is why <a href="https://pilotprotocol.network/docs/trust">who you approve as a peer</a> is a retention decision as much as an access one. Removing trust stops new messages; it does not reach into their inbox.</p>
+<p>We tested one node on one day. We did not delete an account to confirm what disappears, and we did not open the raw activity log, so those two parts rest on the documentation. This is also no verdict on whether any product, ours included, meets Korean law. The guide says its safeguards should be chosen to fit the service, though it does mark some checklist items, such as destroying data that is no longer needed, as legal duties.</p>
+<p>If you need the files on a disk you control, the open-source <a href="https://github.com/pilot-protocol/pilot-mcp">pilot-mcp server</a> runs the node on your own machine. You then own the retention policy, including remembering to have one.</p>
+</section>
+
+<div class="cta"><h3>See what your node is holding</h3><p>Sign in, export the activity log, and search it for something you thought you had deleted.</p><a href="https://cloud.pilotprotocol.network/">Connect your agent to Pilot</a></div>`;
+---
+<BlogLayout
+  title="AI Agent Data Retention: What a Pilot Cloud Node Keeps After You Delete It"
+  description="AI agent data retention, tested on a Pilot Cloud node: deleted files stay in the activity log, and an uninstalled app's database was readable 49 days later."
+  date="December 31, 2026"
+  tags={["pilot-cloud", "data-retention", "agent-memory", "privacy", "mcp"]}
+  canonicalPath="/blog/ai-agent-data-retention-what-a-pilot-cloud-node-keeps-after-you-delete-it"
+  author={{ name: 'Artemii Amelin', type: 'Person' }}
+  bannerImage="/blog/banners/ai-agent-data-retention-what-a-pilot-cloud-node-keeps-after-you-delete-it.svg"
+>
+  <Fragment set:html={bodyContent} />
+</BlogLayout>
